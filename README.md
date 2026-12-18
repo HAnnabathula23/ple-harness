@@ -1,101 +1,67 @@
-# custom-openai: full-featured custom harness on the OpenAI API
+# eor-harness: an engineer-of-record harness for PLE
 
-The most complete reference harness in this repository. It talks to the model via the OpenAI Chat Completions API (the Responses API for OpenAI's GPT-6 models) using `MODEL_BASE_URL`, `MODEL_API_KEY`, and `MODEL_NAME`, so the exact same code runs against any `google-cloud/<id>` model (by default `google-cloud/gpt-oss-120b`) and, for local runs, against OpenAI or a model you serve ([`local-model`](../local-model/) uses `serve.py` unchanged). For a stripped-down version of the core loop in under 250 lines, see [`minimal`](../minimal/).
+A harness for [Physical-Engineering's Last Exam](https://github.com/google-research/ple),
+built on the kit's `custom-openai` reference harness (Apache-2.0). It calls any
+`google-cloud/<id>` model over the OpenAI-compatible endpoint; the default is
+`google-cloud/gemini-4-neon`.
+
+## What it adds to `custom-openai`
+
+Every addition has a switch under `env:` in `submission.yaml`, so each can be ablated on the dev set.
+
+| Switch | Default | What it does | Failure it targets |
+|---|---|---|---|
+| `ENG_PROMPT` | `1` | An engineer-of-record workflow prompt: scope a checklist, read governing documents and watch for supersessions, calculate in code with units, check hard constraints before optimizing, give definite decisions, use the task's own tools for e-mails and trackers, keep scratch files out of graded folders | Wrong clause or revision, unit errors, hedged conclusions, infeasible designs |
+| `PROBE` | `1` | Before the first model call, one command surveys the workspace (file inventory with sizes, installed commands and Python modules) and adds it to the task | Wasted early turns, using libraries that are not installed |
+| `DOC_TOOLS` | `1` | `read_document` (PDF, DOCX with tables and comments, XLSX with row numbers and optional formulas, PPTX, EML) and `write_office` (real .docx from Markdown, .xlsx from rows with formulas), both run in the harness container. The task container does not need any of those libraries. Also `notes`, a checklist kept in full through context compaction | Misread documents, fake Office files, lost requirements |
+| `VISION` | Claude, Gemini | `view_pages`: renders PDF pages or images for the model, with `crop` to zoom into callouts and title blocks. Turns itself off if the endpoint refuses images | Drawing callouts that have no text layer |
+| `VERIFY_ROUNDS` | `1` | When the model first says it is done, the harness checks every path the task names (missing or unchanged since the start), lists the files changed during the task, repeats the task statement, and asks for a check-and-fix pass | Missing deliverables, stopping early |
+| `REVIEWER` | `1` | In the first verification round, a fresh model call sees only the task and the produced files' text and lists defects | Self-confirmation bias |
+| `TOKEN_BUDGET`, `MAX_TURNS` | `0` (no limit) | Soft budgets, after which the model has 12 turns to finalize | Data for score-vs-cost curves |
+| `TIME_LIMIT_SEC` | `0` (the task's limit) | Caps the task's time limit, for dev runs on machines that stop jobs sooner (GitHub Actions: 6 hours) | A killed job leaving no deliverable |
+| `RETRY_PATIENCE_SEC` | `1800` | After the five standard retries, keep retrying rate limits, overloads and dropped connections every 120 s, or after the server's `Retry-After` if that is longer, until this much waiting (while task time remains) | A busy gateway or a free-tier rate limit ending a task with no deliverable |
+
+Everything else comes unchanged from `custom-openai`: streaming, context compaction, MCP tool discovery, deadline handling.
+
+## Files
 
 | File | Purpose |
 |---|---|
-| `serve.py` | Agent loop, container and MCP tools, context compaction, and deadline management |
-| `taskbridge.py` | Serve protocol implementation (shared across Python samples) |
-| `requirements.txt` | Pinned `openai` and `websockets` dependencies |
-| `submission.yaml` | Model declaration, build command, and server startup command |
+| `serve.py` | Agent loop, tools, probe, verification, budgets |
+| `engtools.py` | Document conversion, page rendering and Office writers (pypdfium2, python-docx, openpyxl, python-pptx, Pillow) |
+| `taskbridge.py` | The kit's serve-protocol implementation (unchanged) |
+| `tests/test_engtools.py` | Round-trip tests for the document tools |
+| `.github/workflows/dev-eval.yml`, `ci/` | Free dev runs on GitHub Actions: one job per task, the model switched to a free endpoint for the run, results encrypted before upload (`ci/collect.sh` fetches them) |
+| `tests/mock_eval.py` | End-to-end test without Docker: a mock evaluator and a scripted model server run one task through probe, tools, images, verification, the reviewer and a rate-limit retry. With `--live` it uses a real model on a small synthetic footing check |
 
-## How it works
-
-### Tools and MCP discovery
-The model gets four core tools that execute inside the task container: `bash`,
-`read_file`, `write_file` (with `append` support for large files), and
-`edit_file` (exact string replacement).
-
-When a task provides MCP servers (documents, spreadsheets, email, CAD, etc.),
-small catalogs (up to 128 total tools and under 40,000 characters of schema
-JSON) are exposed directly as function tools. When the catalog is larger, the
-prompt lists the available MCP servers and provides `mcp_find` and `mcp_call`
-tools so the model can search and invoke them on demand without bloating every
-prompt.
-
-### GPT-6 on the Responses API
-In a local run on `openai/<model>`, OpenAI's GPT-6 models (such as
-`gpt-6-astra`) reject requests that combine function tools with
-`reasoning_effort` on `/v1/chat/completions`, so `serve.py` calls them through
-the Responses API at `max` effort (and automatically falls back to the Responses
-API if any other model returns that `400`). The harness keeps its internal
-message history in Chat Completions format and converts it on each call, passing
-`store: false` and round-tripping output items (including encrypted reasoning
-items) across turns. All other models, including `local-model`, use Chat
-Completions.
-
-### Streaming and deadline handling
-Every model call is streamed. Tool calls execute and return results along with
-the remaining time from `limits.agent_timeout_sec`. If a response is truncated
-at the token limit or empty, the harness prompts the model to continue and
-stitches truncated replies together.
-
-`serve.py` caps every `bash` command's timeout so it ends before the wrap-up
-window. Three minutes before the task deadline, it interrupts any in-flight
-stream and asks the model for its final summary. If time runs out before the summary finishes,
-whatever text has streamed so far is sent as `final_message`.
-
-### Retries and context compaction
-Assistant messages preserve provider-specific fields (such as Gemini thought
-signatures and Claude signed thinking blocks), and Claude calls mark the system
-prompt and newest message with `cache_control` for prompt caching. Timeouts,
-`429` rate limits, `5xx` errors, dropped connections, mid-stream errors, and
-streams that end without a finish reason are retried up to five times with
-backoff (`RETRY_WAITS`, 5 seconds to 2 minutes, stopping before the wrap-up
-window) without adding failed partial responses to the conversation. If an
-endpoint rejects `max_completion_tokens`, the harness falls back to `max_tokens`
-or lowers the requested limit automatically.
-
-To keep long runs within the context window, large tool outputs are head/tail
-truncated immediately. Once the prompt exceeds `COMPACT_AT_TOKENS` (or if the
-endpoint returns a context-length error), the harness first trims older tool
-outputs that the model has already seen. If the conversation is still too large,
-it asks the model to summarize older turns into concise notes while preserving
-Claude's signed thinking blocks on the recent turns kept in history.
-
-## Configuring the model
-
-```yaml
-model_api: google-cloud/gpt-oss-120b
-```
-
-A `google-cloud/<id>` entry contains no API key; the harness reads the key from
-environment variables. To switch models, set `model_api` to another
-`google-cloud/<id>` model. For a local run on your own OpenAI key, set
-`model_api: openai/<model>` and put `OPENAI_API_KEY` in your environment or
-`--env-file`; such an entry is not accepted for submission
-([`docs/models.md`](../../docs/models.md#your-own-model-local-runs-only)).
-
-Optional settings under `env:` in `submission.yaml`:
-
-| Variable | Default | Description |
-|---|---|---|
-| `MAX_OUTPUT_TOKENS` | `32000` | Max completion tokens per call (lowered automatically if the endpoint enforces a smaller cap). For GPT 6 Astra in a local run, whose reasoning counts toward it, set its maximum, `128000` |
-| `COMPACT_AT_TOKENS` | `150000` | Prompt token threshold that triggers context compaction (this sample sets `90000` for gpt-oss's 131,072-token window; raise it when you switch to a model with a larger one) |
-| `REASONING_EFFORT` | the model's highest | Reasoning level sent with each call: `max` for Claude, GLM, GPT-6 and DeepSeek-V4, `high` for the others |
-
-## Debugging on your host
-
-To run `serve.py` directly on your host outside Docker:
+Run the tests with the packages from `requirements.txt` plus `reportlab`:
 
 ```bash
-python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
-MODEL_BASE_URL=http://localhost:4000/v1 MODEL_API_KEY=$MODEL_PROXY_KEY MODEL_NAME=gpt-oss-120b PORT=8765 \
-    .venv/bin/python serve.py
+python tests/test_engtools.py && python tests/mock_eval.py
 ```
 
-Then connect `eval/run.py` to it from the competition repository:
+To try a real model on any OpenAI-compatible endpoint, free tiers included:
 
 ```bash
-uv run python eval/run.py --url ws://127.0.0.1:8765 --name custom-openai --tasks data-center-site-model
+LIVE_BASE_URL=https://integrate.api.nvidia.com/v1 LIVE_MODEL=openai/gpt-oss-120b LIVE_API_KEY=... python tests/mock_eval.py --live
 ```
+
+The live task was written for this test and contains no competition data. It passes when the model finds the addendum that lowers the allowable bearing pressure and sizes F1 at 3.3 m (3.1 m if it misses the addendum). The model's commands run under `sandbox-exec` on macOS or `bwrap` on Linux, with no network access and no writes outside a temporary folder.
+
+## Running on the dev set
+
+Without a machine of your own: the `dev-eval` workflow (Actions tab) runs tasks on GitHub's free runners for public repositories. It needs the repository secrets `MODEL_API_KEY`, `HF_TOKEN` and `RESULTS_PASSPHRASE`, and is described at the top of `.github/workflows/dev-eval.yml`. Fetch the results with `RESULTS_PASSPHRASE=... ci/collect.sh <run id>`.
+
+From a clone of `google-research/ple`, with Docker running:
+
+```bash
+uv run python -m kit check ../ple-harness --env-file local.env
+uv run python eval/run.py ../ple-harness --env-file local.env --tasks wind-diaphragm-shear
+uv run python eval/run.py ../ple-harness --env-file local.env
+```
+
+For an ablation, copy the entry and change one switch in `submission.yaml`. Use a separate `--out` folder so each run's artifacts stay apart.
+
+## License
+
+Apache 2.0 (see `LICENSE`). `serve.py` and `taskbridge.py` derive from Google's Apache-2.0 sample harness.

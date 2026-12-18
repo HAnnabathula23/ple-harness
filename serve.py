@@ -24,23 +24,76 @@ OpenAI's GPT-6 models (`RESPONSES_MODELS`).
 Optional environment variables: `MAX_OUTPUT_TOKENS` (default `32000`),
 `COMPACT_AT_TOKENS` (default `150000`), and `REASONING_EFFORT` (default `max`
 for Claude, GLM, GPT-6 and DeepSeek-V4, `high` for other models).
+
+ple-harness additions (each can be switched off for ablations):
+
+- `ENG_PROMPT` (default `1`): the engineer-of-record system prompt instead of
+  the generic one.
+- `PROBE` (default `1`): before the first model call, survey the workspace
+  (file inventory, installed tools and Python modules) and add it to the task.
+- `DOC_TOOLS` (default `1`): `read_document`, `write_office` and `notes`
+  tools; `view_pages` too when `VISION` is on (default: Claude and Gemini).
+- `VERIFY_ROUNDS` (default `1`): when the model first says it is done, the
+  harness checks the paths the task names and asks it to verify and fix its
+  work this many times before accepting the answer.
+- `REVIEWER` (default `0`): in the first verification round, a fresh model
+  call that sees only the task and the produced files lists defects.
+- `TOKEN_BUDGET`, `MAX_TURNS` (default `0`, no limit): soft budgets after
+  which the agent is asked to finalize, for score-vs-cost studies.
 """
 
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import os
 import posixpath
 import re
+import shlex
 import sys
+import time
 import types
 from typing import Any
 
+import engtools
 import openai
 import taskbridge
 
 MODEL = os.environ.get("MODEL_NAME", "")
+
+
+def _flag(name: str, default: bool) -> bool:
+  value = os.environ.get(name, "").strip().lower()
+  if not value:
+    return default
+  return value not in ("0", "false", "no", "off")
+
+
+ENG_PROMPT = _flag("ENG_PROMPT", True)
+PROBE = _flag("PROBE", True)
+DOC_TOOLS = _flag("DOC_TOOLS", True)
+# Vision is on for model families whose sponsored endpoints accept images.
+VISION = DOC_TOOLS and _flag(
+    "VISION", any(m in MODEL.lower() for m in ("claude", "gemini"))
+)
+VERIFY_ROUNDS = int(os.environ.get("VERIFY_ROUNDS", "1") or 0)
+REVIEWER = _flag("REVIEWER", False)
+TOKEN_BUDGET = int(os.environ.get("TOKEN_BUDGET", "0") or 0)
+MAX_TURNS = int(os.environ.get("MAX_TURNS", "0") or 0)
+# turns allowed to finalize after a soft budget runs out
+WRAP_TURNS = 12
+# verification is skipped when less than this much time is left beyond the
+# finish margin
+VERIFY_MIN_SEC = 600
+# image messages kept in the conversation (older ones become a note)
+IMAGE_KEEP = 3
+# a rough token cost of one page image, for context accounting
+IMAGE_TOKENS = 1600
+# turns at which the harness checks that some deliverable has been written
+DELIVERABLE_CHECK_TURNS = (40, 80)
+# largest file the document tools fetch from the task container
+MAX_FETCH_BYTES = 80_000_000
 # The model's highest reasoning level: max for Claude, GLM, GPT-6 and
 # DeepSeek-V4, high for the others (Gemini refuses max). REASONING_EFFORT
 # overrides it.
@@ -67,6 +120,16 @@ MAX_TOOLS = 128
 KEEP_RECENT_RESULTS = 12
 FINISH_MARGIN_SEC = 180
 RETRY_WAITS = (5, 15, 30, 60, 120)
+# ple-harness: after RETRY_WAITS, keep retrying rate limits, overloads and
+# dropped connections every RETRY_WAITS[-1] seconds (or the server's
+# Retry-After, up to RETRY_AFTER_MAX) until this many seconds of waiting, so a
+# busy shared gateway or a free-tier rate limit does not end the task.
+RETRY_PATIENCE_SEC = int(os.environ.get("RETRY_PATIENCE_SEC", "1800") or 0)
+RETRY_AFTER_MAX = 600
+# ple-harness: an optional cap, in seconds, on the task's own time limit, for
+# dev runs on machines that stop a job sooner (GitHub Actions: 6 hours a job,
+# image builds and grading included). 0 keeps the task's limit.
+TIME_LIMIT_SEC = int(os.environ.get("TIME_LIMIT_SEC", "0") or 0)
 # How endpoints word an error saying the conversation no longer fits (xAI's:
 # "maximum prompt length is N but the request contains M tokens"). OpenAI's
 # error for too many tools ("'tools': array too long") does not match.
@@ -145,6 +208,151 @@ container, so they are real files of that format.
 
 When the work is done, answer without calling a tool: a short summary of what you delivered (the path of each file) \
 and the key results. That answer is graded together with your files."""
+
+ENG_SYSTEM = """You are a senior licensed engineer (structural, civil, electrical and mechanical) doing a real \
+project task in a Linux container. Your tools act inside it: bash (it starts in {workdir}), read_file, write_file and \
+edit_file{doc_tools}. The container has no internet access.{mcp}
+
+Work the way a careful engineer of record would:
+1. Scope. Read the whole task. Record in your notes every deliverable it asks for (exact path, file name, format) \
+and every question, decision, constraint and number it asks for. This list is your checklist.
+2. Investigate. Survey the project files before deciding anything, and read the governing documents (specifications, \
+standards, approval conditions, review comments, drawings, schedules, correspondence) that bear on each checklist \
+item. The project's own documents override general knowledge and generic code values. Watch for revisions and \
+supersessions (Rev A vs Rev B, superseded folders, later e-mails or addenda that change an earlier requirement) and \
+use the governing one. Drawings carry information in callouts, notes, schedules and title blocks: look at the sheet \
+itself when its text layer is thin.
+3. Calculate. Do every calculation in code (python3), never in your head. Carry units explicitly and convert with \
+care (kip/kN, psf/kPa, ft/m, kcmil/mm2, degF/degC, gpm/L/s). Note the document, clause or table each input comes \
+from. Where the documents are silent, state the assumption and choose the conservative one.
+4. Check hard constraints. Safety and feasibility limits (capacities, clearances, clashes, code minimums, ampacity, \
+voltage drop, drift, settlement, setbacks, required counts) are pass/fail: a design that breaks one is worth far \
+less than a plainer design that meets them all. Check each one with code. Only then, if the task has an objective \
+(cost, length, area, count), improve the design without breaking any constraint.
+5. Deliver. Write each deliverable exactly where, under the name and in the format the task asks for. Write a \
+first complete version early, then improve it. Give definite answers and decisions (approve or reject, pass or fail, \
+the number, the option chosen) with the basis for each: reviewers grade conclusions, not hedges. Produce Office files \
+(docx, xlsx, pptx) and PDFs as real files of that format. If the task asks you to send an e-mail, update a tracker, \
+open a work package or file a record, do it with the task's own tools: a file describing it does not count.
+6. Keep the project clean. Put scratch scripts and intermediate files in /tmp/work, not in the project folders: \
+whatever you leave in the project and output folders is handed to the reviewer.
+7. Verify before you finish: reopen every deliverable, check it against your checklist, recompute the key numbers \
+a second way, and fix what is wrong.
+
+You have about {minutes} minutes in total; the time left is shown after the results of your tools. Do not stop \
+early: a complete, checked deliverable is worth much more than a fast one.
+
+When the work is done, answer without calling a tool: a short report a reviewer can read on its own: each \
+deliverable's path, the key results and decisions with their basis, and any assumptions or open items. That answer \
+is graded together with your files."""
+
+DOC_TOOLS_NOTE = """, read_document (PDF, Word, Excel, PowerPoint and e-mail files as text), write_office (real \
+.docx and .xlsx files from Markdown or rows) and notes (your checklist and findings, kept when old turns are \
+removed){vision}"""
+
+VISION_NOTE = """, and view_pages, which shows PDF pages or images as pictures (crop to zoom into part of a \
+drawing)"""
+
+OVERVIEW = """
+
+<workspace_overview note="gathered by the harness before you started">
+{overview}
+</workspace_overview>"""
+
+VERIFY_PROMPT = """Before you finish, check your work as the engineer who has to sign it would (check {n} of \
+{total}).
+
+The harness looked at the paths the task names (size in bytes, and whether the file changed during this task):
+{paths}
+
+Files created or changed in the project folders during this task:
+{changed}
+{review}
+1. Go through the task statement (repeated below) and your checklist. For each deliverable: is it at the exact path, \
+with the exact name and format? Open it (read_document for Office and PDF files) and confirm it is complete: no \
+placeholders or TODOs, no missing sections, every question answered with a definite value or decision and its basis.
+2. Recompute the key numbers a second way (an independent method, a hand check of one case, units and orders of \
+magnitude) and check every hard constraint with code.
+3. Remove scratch files you left in the project or output folders.
+4. Fix every problem you find. Then reply with your final report (no tool call).
+
+Task statement:
+<task>
+{instruction}
+</task>"""
+
+REVIEW_NOTE = """
+An independent checking engineer who saw only the task statement and the text of your files reported:
+<review>
+{review}
+</review>
+Weigh each point against the documents; fix the ones that are right.
+"""
+
+REVIEWER_SYSTEM = """You are a meticulous checking engineer. A colleague produced the files below for the task \
+below; you see the task statement, the text of their files and their summary, but not the project's source \
+documents. List concrete defects only: missing deliverables or sections, a wrong file name, format or location, \
+questions left unanswered or answered without a definite value or decision, numbers that look wrong (say why), unit \
+errors, violated constraints, internal inconsistencies between files, placeholders. Be specific (file, section, \
+value). Do not praise and do not restate the task. If nothing is wrong, answer "No defects found." Stay under 400 \
+words."""
+
+DELIVERABLE_NUDGE = (
+    "\n[harness: no file at the paths the task names has been written yet."
+    " Write a first complete version of each deliverable soon, then improve it.]"
+)
+
+BUDGET_PROMPT = (
+    "The step budget for this task is nearly used up. In the next few steps,"
+    " make sure every deliverable is written, complete and at the right path,"
+    " then reply with your final report (no tool call)."
+)
+
+PROBE_SCRIPT = r"""
+set +e
+echo "EPOCH=$(date +%s)"
+touch /tmp/.harness_t0 2>/dev/null
+echo "user: $(id -un 2>/dev/null) | workdir: $(pwd) | date: $(date -u +%Y-%m-%dT%H:%MZ)"
+mkdir -p /tmp/work 2>/dev/null && echo "scratch dir: /tmp/work"
+printf 'commands:'
+for t in python3 pip3 soffice libreoffice pdftotext pdftoppm pdfinfo qpdf gs magick convert \
+  node java ifcconvert IfcConvert freecadcmd FreeCADCmd sqlite3 jq zip unzip git gcc; do
+  command -v "$t" >/dev/null 2>&1 && printf ' %s' "$t"
+done
+echo
+if command -v python3 >/dev/null 2>&1; then
+python3 - <<'PY' 2>/dev/null
+import importlib.util, sys
+mods = ("numpy scipy pandas sympy matplotlib openpyxl xlsxwriter docx pptx pypdf PyPDF2 "
+        "pdfplumber fitz pypdfium2 reportlab fpdf ifcopenshell shapely trimesh networkx "
+        "ezdxf cadquery FreeCAD pint CoolProp handcalcs pulp ortools cvxpy").split()
+have = [m for m in mods if importlib.util.find_spec(m)]
+print("python", sys.version.split()[0], "modules:", " ".join(have) or "(none of the usual)")
+PY
+fi
+files() {
+  if find / -maxdepth 0 -printf '' >/dev/null 2>&1; then
+    find "$1" -xdev \( -name .git -o -name node_modules -o -name __pycache__ -o -name .apps_data \
+      -o -path /app/tools \) -prune -o -type f -printf '%s\t%p\n' 2>/dev/null
+  else
+    find "$1" -xdev \( -name .git -o -name node_modules -o -name __pycache__ -o -name .apps_data \
+      -o -path /app/tools \) -prune -o -type f -print 2>/dev/null
+  fi
+}
+seen=""
+for root in "$(pwd)" /app /filesystem /workdir /workspace /data /output; do
+  [ -d "$root" ] || continue
+  real=$(cd "$root" && pwd -P)
+  case " $seen " in *" $real "*) continue;; esac
+  seen="$seen $real"
+  total=$(files "$root" | wc -l | tr -d ' ')
+  echo
+  echo "== files under $root ($total; size in bytes, then path)"
+  files "$root" | sort -t "$(printf '\t')" -k2 | head -n 350
+  [ "$total" -gt 350 ] && echo "... ($((total - 350)) more; list them with find)"
+done
+[ -d /app/tools ] && echo && echo "(/app/tools holds the task applications' internals; use the task's own tools)"
+"""
 
 MCP_DIRECT = """
 
@@ -255,6 +463,151 @@ MCP_TOOLS = [
         arguments={"type": "object"},
     ),
 ]
+DOC_TOOL_DEFS = [
+    tool(
+        "read_document",
+        "Read a file from the task container as text: PDF (page by page, the"
+        " first 40 pages unless you pass pages), Word .docx (headings, tables"
+        " and comments), Excel .xlsx (sheet by sheet, with row numbers),"
+        " PowerPoint .pptx, e-mail .eml, or any text file.",
+        ["path"],
+        path={"type": "string"},
+        pages={
+            "type": "string",
+            "description": "PDF pages to read, e.g. '1-5,9'.",
+        },
+        sheet={
+            "type": "string",
+            "description": "Workbook: read only this sheet.",
+        },
+        max_rows={
+            "type": "integer",
+            "description": "Workbook: rows shown per sheet (default 400).",
+        },
+        formulas={
+            "type": "boolean",
+            "description": "Workbook: show formulas instead of saved values.",
+        },
+        offset={
+            "type": "integer",
+            "description": (
+                "Skip this many characters of the text (to read past a cut)."
+            ),
+        },
+    ),
+    tool(
+        "write_office",
+        "Create a real Office file in the task container: a .docx from"
+        " Markdown (# headings, paragraphs, - and 1. lists, | pipe | tables |,"
+        " **bold**, --- page break), or an .xlsx from rows (cells starting"
+        " with '=' are formulas). Use it when the container lacks python-docx"
+        " or openpyxl, or for a clean memo or schedule.",
+        ["path", "content"],
+        path={
+            "type": "string",
+            "description": "Destination ending in .docx or .xlsx.",
+        },
+        content={
+            "type": "string",
+            "description": (
+                'For .docx: Markdown. For .xlsx: JSON {"sheets": [{"name":'
+                ' "...", "rows": [["header", ...], [1, 2, "=A2*B2"]]}]}, or'
+                " CSV text for a single sheet."
+            ),
+        },
+    ),
+    tool(
+        "notes",
+        "Your working notes: the deliverables checklist, key findings with"
+        " their sources, decisions and open items. Unlike the conversation,"
+        " they are kept in full when old turns are removed to save context."
+        " 'add' appends text, 'set' replaces all notes, 'show' returns them.",
+        ["action"],
+        action={"type": "string", "enum": ["add", "set", "show"]},
+        text={"type": "string"},
+    ),
+]
+VIEW_TOOL = tool(
+    "view_pages",
+    "Look at PDF pages or an image file as pictures, to read drawings,"
+    " diagrams, markups, stamps and tables that text extraction misses. Up to"
+    " 4 pages per call. crop zooms into part of the page: [x0, y0, x1, y1] as"
+    " fractions of its width and height from the top left, e.g. [0.5, 0.5, 1,"
+    " 1] is the bottom-right quarter (often the title block).",
+    ["path"],
+    path={"type": "string"},
+    pages={
+        "type": "string",
+        "description": "PDF pages, e.g. '3' or '1-2' (default the first).",
+    },
+    crop={
+        "type": "array",
+        "items": {"type": "number"},
+        "description": "[x0, y0, x1, y1], each from 0 to 1.",
+    },
+)
+# Absolute paths a task statement names, deliverables among them
+PATH_RE = re.compile(
+    r"(?<![\w./-])(/(?:app|filesystem|workdir|workspace|data|output|outputs"
+    r"|home|mnt|srv|project|task)(?:/[^\s`'\"<>()\[\]{},;|*]*)?)"
+)
+
+
+def retry_after(error: BaseException) -> float:
+  """Returns the seconds a failed response's Retry-After header asks for, or 0.
+
+  Args:
+    error: The exception a model call raised.
+  """
+  response = getattr(error, "response", None)
+  headers = getattr(response, "headers", None)
+  value = headers.get("retry-after") if headers is not None else None
+  try:
+    return max(0.0, float(value)) if value else 0.0
+  except ValueError:  # an HTTP date: wait the default instead
+    return 0.0
+
+
+def named_paths(instruction: str) -> list[str]:
+  """Returns the absolute paths a task statement names, in order, deduplicated.
+
+  Args:
+    instruction: The task statement.
+
+  Returns:
+    Up to 40 paths, with trailing punctuation removed.
+  """
+  out: list[str] = []
+  for m in PATH_RE.finditer(instruction):
+    p = m.group(1).rstrip(".:!?")
+    if p.count("/") >= 2 and p not in out:
+      out.append(p)
+  return out[:40]
+
+
+async def convert(fn: Any, *args: Any) -> Any:
+  """Runs an engtools function in a thread; any failure becomes a ValueError.
+
+  Document libraries raise many exception types on a corrupt or misnamed file
+  (zipfile.BadZipFile, PIL's UnidentifiedImageError, python-docx's
+  PackageNotFoundError, LookupError for an unknown charset, ...). The model
+  should see those as a tool error, not end the task.
+  """
+  try:
+    return await asyncio.to_thread(fn, *args)
+  except Exception as exc:  # pylint: disable=broad-exception-caught
+    raise ValueError(f"{type(exc).__name__}: {exc}"[:500]) from exc
+
+
+def image_parts(content: Any) -> int:
+  """Counts the image parts in a message's content."""
+  if not isinstance(content, list):
+    return 0
+  return sum(
+      1
+      for p in content
+      if isinstance(p, dict) and p.get("type") in ("image_url", "input_image")
+  )
 
 
 def clip(text: str, limit: int = TOOL_RESULT_CHARS) -> str:
@@ -482,6 +835,13 @@ def marked(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
               "cache_control": {"type": "ephemeral"},
           }],
       }
+    elif isinstance(content, list) and content:
+      # a message with images: the breakpoint goes on its last part
+      out[i] = {
+          **m,
+          "content": content[:-1]
+          + [{**content[-1], "cache_control": {"type": "ephemeral"}}],
+      }
     else:
       out[i] = {**m, "cache_control": {"type": "ephemeral"}}
   return out
@@ -510,7 +870,15 @@ def response_input(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
           "output": m["content"],
       })
     elif m["role"] != "assistant":
-      items.append({"role": m["role"], "content": m["content"]})
+      content = m["content"]
+      if isinstance(content, list):
+        content = [
+            {"type": "input_image", "image_url": p["image_url"]["url"]}
+            if p.get("type") == "image_url"
+            else {"type": "input_text", "text": p.get("text", "")}
+            for p in content
+        ]
+      items.append({"role": m["role"], "content": content})
     elif "output_items" in m:
       calls = iter(m.get("tool_calls") or [])
       for item in m["output_items"]:
@@ -815,10 +1183,46 @@ class Agent:
     # max_tokens once an endpoint refuses this one
     self.token_limit = "max_completion_tokens"
     # empty once an endpoint refuses it
-    self.effort = {"reasoning_effort": EFFORT}
+    # REASONING_EFFORT=default sends none: the sponsored gateway then uses
+    # the model's highest level (e.g. Gemini 4 Neon's xhigh)
+    self.effort = (
+        {}
+        if EFFORT.lower() in ("default", "none")
+        else {"reasoning_effort": EFFORT}
+    )
     # whether calls go to the Responses API rather than Chat Completions
     self.responses = MODEL.lower().startswith(RESPONSES_MODELS)
     self.finish_margin = FINISH_MARGIN_SEC
+    # ple-harness state
+    self.notes = ""
+    self.pending_images: list[str] = []
+    self.epoch: int | None = None  # the task container's clock at the start
+    self.named = named_paths(session.instruction)
+    self.turns = 0
+    self.verified = 0
+    self.wrap_turns: int | None = None  # turns since a soft budget ran out
+    self.totals = {"input": 0, "cached": 0, "output": 0, "calls": 0}
+    self.started = time.monotonic()
+    self._doc_cache: dict[str, bytes] = {}
+    self.vision_off = False  # set when the endpoint refuses images
+    if DOC_TOOLS:
+      self.tools += DOC_TOOL_DEFS + ([VIEW_TOOL] if VISION else [])
+
+  def system_prompt(self, mcp: str, left: float | None) -> str:
+    """Builds the system prompt for this task."""
+    minutes = int(left / 60) if left else "unlimited"
+    if not ENG_PROMPT:
+      return SYSTEM.format(
+          workdir=self.session.workdir, mcp=mcp, minutes=minutes
+      )
+    doc = (
+        DOC_TOOLS_NOTE.format(vision=VISION_NOTE if VISION else "")
+        if DOC_TOOLS
+        else ""
+    )
+    return ENG_SYSTEM.format(
+        workdir=self.session.workdir, doc_tools=doc, mcp=mcp, minutes=minutes
+    )
 
   async def run(self) -> str:
     """Runs the agent tool-calling loop until the task is complete.
@@ -827,6 +1231,9 @@ class Agent:
       The final summary message produced by the agent.
     """
     mcp = await self.connect_mcp()
+    overview = await self.probe() if PROBE else ""
+    if self.epoch is None:
+      await self.mark_start()
     left = self.session.time_left()
     # time kept for the final summary: FINISH_MARGIN_SEC, or a quarter of a
     # short task's time
@@ -836,22 +1243,36 @@ class Agent:
         else min(FINISH_MARGIN_SEC, max(left, 0) / 4)
     )
     self.messages = [
+        {"role": "system", "content": self.system_prompt(mcp, left)},
         {
-            "role": "system",
-            "content": SYSTEM.format(
-                workdir=self.session.workdir,
-                mcp=mcp,
-                minutes=int(left / 60) if left else "unlimited",
-            ),
+            "role": "user",
+            "content": self.session.instruction
+            + (OVERVIEW.format(overview=overview) if overview else ""),
         },
-        {"role": "user", "content": self.session.instruction},
     ]
+    try:
+      return await self.loop()
+    finally:
+      await self.session.log(
+          f"usage totals: {self.totals['calls']} calls, input"
+          f" {self.totals['input']} (cached {self.totals['cached']}), output"
+          f" {self.totals['output']}; {self.turns} turns,"
+          f" {self.verified} verification round(s),"
+          f" {int(time.monotonic() - self.started)} s"
+      )
+
+  async def loop(self) -> str:
+    """The tool-calling loop: model turn, tools, repeat until done."""
     # head: the text of an answer cut off at the output limit
     nudges, head = 0, ""
     while True:
       left = self.session.time_left()
       if left is not None and left < self.finish_margin:
         return await self.finish("Time is almost up.")
+      if self.wrap_turns is not None:
+        self.wrap_turns += 1
+        if self.wrap_turns > WRAP_TURNS:
+          return await self.finish("The step budget is used up.")
       try:
         reply = await self.complete(head=head)
       except OutOfTime:
@@ -861,6 +1282,7 @@ class Agent:
       # what it streamed is the answer if the summary call fails too
       except CutOff:
         return await self.finish("Time is almost up.")
+      self.turns += 1
       arguments = [parse_arguments(call) for call in reply.calls.values()]
       if reply.text or reply.calls:
         # A turn with neither (its output went to hidden reasoning, or a content
@@ -885,6 +1307,13 @@ class Agent:
           })
           continue
         if visible(reply.text) or nudges >= 2:
+          if self.should_verify():
+            # the model says it is done: have it check its work first
+            nudges, head = 0, ""
+            self.messages.append(
+                {"role": "user", "content": await self.verify_prompt(text)}
+            )
+            continue
           return text or self.session.final_message
         nudges += 1  # only consecutive empty turns end the run
         self.messages.append({
@@ -913,8 +1342,295 @@ class Agent:
       left = self.session.time_left()
       if left is not None:
         self.messages[-1]["content"] += f"\n[{int(left // 60)} minutes left]"
+      if self.turns in DELIVERABLE_CHECK_TURNS and not await self.wrote_any():
+        self.messages[-1]["content"] += DELIVERABLE_NUDGE
+      self.attach_images()
+      if self.wrap_turns is None and self.over_budget():
+        self.wrap_turns = 0
+        self.messages.append({"role": "user", "content": BUDGET_PROMPT})
       if self.prompt_tokens > self.compact_at():
         await self.compact()
+
+  # --- ple-harness: workspace probe, verification and budgets -----------------
+
+  async def probe(self) -> str:
+    """Surveys the task container before the first model call.
+
+    Returns:
+      A file inventory and the tools and Python modules installed, or "".
+    """
+    try:
+      result = await self.session.exec(PROBE_SCRIPT, 90)
+    except (taskbridge.TaskError, ValueError) as exc:
+      await self.session.log(f"probe failed: {exc}")
+      return ""
+    output = result.get("output") or ""
+    m = re.search(r"^EPOCH=(\d+)$", output, re.M)
+    if m:
+      self.epoch = int(m.group(1))
+      output = output.replace(m.group(0) + "\n", "", 1)
+    return clip(output.strip(), 24_000)
+
+  async def mark_start(self) -> None:
+    """Records the task container's clock (and a marker file) at the start."""
+    try:
+      result = await self.session.exec(
+          "date +%s; touch /tmp/.harness_t0 2>/dev/null", 30
+      )
+      self.epoch = int((result.get("output") or "").split()[0])
+    except (taskbridge.TaskError, ValueError, IndexError) as exc:
+      await self.session.log(f"could not read the container clock: {exc}")
+
+  def should_verify(self) -> bool:
+    """Whether to ask for a verification round instead of accepting the end."""
+    if self.verified >= VERIFY_ROUNDS or self.wrap_turns is not None:
+      return False
+    left = self.session.time_left()
+    return left is None or left > self.finish_margin + VERIFY_MIN_SEC
+
+  def over_budget(self) -> bool:
+    """Whether a soft budget (TOKEN_BUDGET or MAX_TURNS) has run out."""
+    used = self.totals["input"] + self.totals["output"]
+    return bool(
+        (TOKEN_BUDGET and used >= TOKEN_BUDGET)
+        or (MAX_TURNS and self.turns >= MAX_TURNS)
+    )
+
+  async def inspect_outputs(self) -> tuple[str, list[str]]:
+    """Checks the named paths and lists files changed since the start.
+
+    Returns:
+      (a report of the named paths, the changed files' paths).
+    """
+    ref = self.epoch or 0
+    quoted = " ".join(shlex.quote(p) for p in self.named)
+    script = f"""
+ref={ref}
+mtime() {{ stat -c %Y "$1" 2>/dev/null || stat -f %m "$1" 2>/dev/null || echo 0; }}
+size() {{ stat -c %s "$1" 2>/dev/null || stat -f %z "$1" 2>/dev/null || echo "?"; }}
+for p in {quoted}; do
+  if [ -e "$p" ]; then
+    if [ "$(mtime "$p")" -ge "$ref" ]; then s=changed; else s=unchanged; fi
+    if [ -d "$p" ]; then echo "dir $s $p"; else echo "$(size "$p") $s $p"; fi
+  else
+    echo "MISSING $p"
+  fi
+done
+echo "@@CHANGED@@"
+if [ -e /tmp/.harness_t0 ]; then newer="-newer /tmp/.harness_t0"; else newer="-newermt @$ref"; fi
+for root in "$(pwd)" /app /filesystem /workdir /workspace /data /output; do
+  [ -d "$root" ] && find "$root" -xdev \\( -name .git -o -name __pycache__ -o -path /app/tools \\) -prune \\
+    -o -type f $newer -print 2>/dev/null
+done | sort -u | head -n 300
+"""
+    try:
+      result = await self.session.exec(script, 120)
+    except taskbridge.TaskError as exc:
+      return f"(the check failed: {exc})", []
+    named, _, changed = (result.get("output") or "").partition("@@CHANGED@@")
+    files = [line for line in changed.split("\n") if line.startswith("/")]
+    return named.strip() or "(the task names no absolute paths)", files
+
+  async def wrote_any(self) -> bool:
+    """Whether any file in the project folders changed since the start."""
+    _, files = await self.inspect_outputs()
+    return bool(files) or not self.epoch
+
+  async def verify_prompt(self, summary: str) -> str:
+    """Builds the next verification round's prompt.
+
+    Args:
+      summary: The model's latest final answer.
+
+    Returns:
+      The prompt.
+    """
+    self.verified += 1
+    named, files = await self.inspect_outputs()
+    review = ""
+    if REVIEWER and self.verified == 1:
+      text = await self.review(files, summary)
+      if text:
+        review = REVIEW_NOTE.format(review=text)
+    await self.session.log(
+        f"verification round {self.verified}: {len(files)} changed files"
+        + (", with review" if review else "")
+    )
+    changed = "\n".join(files[:120]) or "(none)"
+    if len(files) > 120:
+      changed += f"\n... and {len(files) - 120} more"
+    return VERIFY_PROMPT.format(
+        n=self.verified,
+        total=VERIFY_ROUNDS,
+        paths=named,
+        changed=changed,
+        review=review,
+        instruction=self.session.instruction,
+    )
+
+  async def review(self, files: list[str], summary: str) -> str:
+    """Asks a fresh model call, without the conversation, to list defects.
+
+    Args:
+      files: Files changed during the task.
+      summary: The agent's own final answer.
+
+    Returns:
+      The reviewer's findings, or "" if the call failed.
+    """
+    budget, parts = 60_000, []
+    for path in files[:12]:
+      if budget <= 0 or path.startswith("/tmp/"):
+        continue
+      try:
+        text = await self.document_text(path, {})
+      except (taskbridge.TaskError, ValueError, RuntimeError) as exc:
+        text = f"(unreadable: {exc})"
+      text = text[: min(15_000, budget)]
+      budget -= len(text)
+      parts.append(f'<file path="{path}">\n{text}\n</file>')
+    messages = [
+        {"role": "system", "content": REVIEWER_SYSTEM},
+        {
+            "role": "user",
+            "content": (
+                f"Task statement:\n<task>\n{self.session.instruction}\n</task>"
+                "\n\nFiles produced:\n"
+                + ("\n".join(parts) or "(none)")
+                + f"\n\nThe engineer's summary:\n{summary}"
+            ),
+        },
+    ]
+    try:
+      reply = await self.stream(messages, "none", self.finish_margin, tools=[])
+    except (openai.OpenAIError, asyncio.TimeoutError) as exc:
+      await self.session.log(f"review failed: {str(exc)[:200]}")
+      return ""
+    await self.report(reply)
+    return visible(reply.text)
+
+  # --- ple-harness: document tools ---------------------------------------------
+
+  async def fetch(self, path: str, cache: bool = True) -> bytes:
+    """Reads a file's bytes from the task container, in parts if large.
+
+    Args:
+      path: The file's path.
+      cache: Whether a repeat read of the same path and size may reuse the
+        last bytes (for zooming into one drawing several times). Text reads
+        always fetch, so a rewritten deliverable is never shown stale.
+    """
+    path = self.path(path)
+    result = await self.session.read_result(path)
+    if not result.get("ok"):
+      raise taskbridge.TaskError(result.get("error") or f"cannot read {path}")
+    size = int(result.get("size") or 0)
+    key = f"{path}:{size}"
+    if cache and key in self._doc_cache:
+      return self._doc_cache[key]
+    if not result.get("truncated"):
+      data = base64.b64decode(result["content_b64"])
+    else:
+      if size > MAX_FETCH_BYTES:
+        raise ValueError(
+            f"{path} is {size} bytes, too large for this tool; use bash"
+        )
+      prefix = f"/tmp/.harness_split_{abs(hash(path)) % 10**8}_"
+      out = await self.session.exec(
+          f"rm -f {prefix}* && split -b 8000000 -d -a 3 {shlex.quote(path)}"
+          f" {prefix} && ls {prefix}*",
+          120,
+      )
+      chunks = sorted((out.get("output") or "").split())
+      if out.get("exit_code") != 0 or not chunks:
+        raise ValueError(f"could not split {path} for reading")
+      data = b"".join([await self.session.read_file(c) for c in chunks])
+      await self.session.exec(f"rm -f {prefix}*", 30)
+    self._doc_cache = {key: data}  # keep the last file for repeated views
+    return data
+
+  async def document_text(self, path: str, args: dict[str, Any]) -> str:
+    """Converts one container file to text with engtools."""
+    data = await self.fetch(path, cache=False)
+    return await convert(
+        engtools.to_text,
+        path,
+        data,
+        args.get("pages"),
+        args.get("sheet"),
+        taskbridge.positive_int(args.get("max_rows"), 400, 5000),
+        bool(args.get("formulas")),
+    )
+
+  async def read_document(self, path: str, **args: Any) -> str:
+    text = await self.document_text(path, args)
+    offset = max(0, int(args.get("offset") or 0))
+    window = text[offset : offset + TOOL_RESULT_CHARS]
+    if offset + TOOL_RESULT_CHARS < len(text):
+      window += (
+          f"\n[... {len(text) - offset - TOOL_RESULT_CHARS} more characters:"
+          f" call again with offset={offset + TOOL_RESULT_CHARS}, or choose"
+          " pages/sheet]"
+      )
+    return window
+
+  async def view_pages(self, path: str, **args: Any) -> str:
+    data = await self.fetch(path)
+    urls, note = await convert(
+        engtools.render, path, data, args.get("pages"), args.get("crop")
+    )
+    self.pending_images += urls
+    return f"{note}; the image(s) follow after the tool results."
+
+  async def write_office(self, path: str, content: Any) -> str:
+    kind = engtools.ext(path)
+    if kind == ".docx":
+      if not isinstance(content, str):
+        content = json.dumps(content)
+      data = await convert(engtools.markdown_to_docx, content)
+    elif kind == ".xlsx":
+      data = await convert(engtools.sheets_to_xlsx, content)
+    else:
+      return "error: write_office writes .docx or .xlsx files"
+    size = await self.session.write_file(self.path(path), data)
+    return f"{path} now holds {size} bytes ({kind[1:]})"
+
+  def note(self, action: str, text: str = "") -> str:
+    if action == "set":
+      self.notes = text
+    elif action == "add":
+      self.notes = (self.notes + "\n" + text).strip()
+    elif action != "show":
+      return "error: action is add, set or show"
+    if action != "show":
+      return f"notes saved ({len(self.notes.splitlines())} lines)"
+    return self.notes or "(no notes yet)"
+
+  def attach_images(self) -> None:
+    """Adds rendered pages as a user message; older images become a note."""
+    if not self.pending_images:
+      return
+    with_images = [n for n, m in enumerate(self.messages) if image_parts(
+        m.get("content"))]
+    for n in with_images[: max(0, len(with_images) - (IMAGE_KEEP - 1))]:
+      self.messages[n]["content"] = [
+          p
+          for p in self.messages[n]["content"]
+          if p.get("type") != "image_url"
+      ] + [{
+          "type": "text",
+          "text": "[older page images removed to save context; view again if"
+          " needed]",
+      }]
+    self.messages.append({
+        "role": "user",
+        "content": [{"type": "text", "text": "Images from view_pages:"}]
+        + [
+            {"type": "image_url", "image_url": {"url": u}}
+            for u in self.pending_images
+        ],
+    })
+    self.pending_images = []
 
   async def finish(self, why: str) -> str:
     """Prompts the model for a final summary without tools when time is up.
@@ -1080,6 +1796,7 @@ class Agent:
     """
     reserve = self.finish_margin if reserve is None else reserve
     waits = iter(RETRY_WAITS)
+    waited = 0
     while True:
       try:
         reply = await self.stream(self.messages, tool_choice, reserve, head)
@@ -1101,8 +1818,12 @@ class Agent:
       except (openai.APIError, StreamCut) as exc:
         failure = exc
       wait = next(waits, None)
+      if wait is None and waited < RETRY_PATIENCE_SEC:
+        wait = RETRY_WAITS[-1]
       if wait is None:
         raise failure
+      wait = max(wait, min(retry_after(failure), RETRY_AFTER_MAX))
+      waited += wait
       left = self.session.time_left()
       if left is not None and left - wait < reserve:
         await self.session.log(
@@ -1145,11 +1866,38 @@ class Agent:
           or self.cut_unread()
       )
     return (
-        self.use_responses(error)
+        self.drop_images(error)
+        or self.use_responses(error)
         or self.use_max_tokens(error)
         or self.drop_effort(error)
         or self.shrink_output(error)
     )
+
+  def drop_images(self, error: str) -> bool:
+    """Removes page images and view_pages once an endpoint refuses images.
+
+    Args:
+      error: Error message string from a 400 response.
+
+    Returns:
+      `True` if images were in the conversation and are now removed.
+    """
+    if not re.search(r"image|multimodal|vision", error, re.I):
+      return False
+    found = False
+    for m in self.messages:
+      if image_parts(m.get("content")):
+        found = True
+        m["content"] = [
+            p for p in m["content"] if p.get("type") != "image_url"
+        ] + [{
+            "type": "text",
+            "text": "[the model endpoint refused page images; use"
+            " read_document instead]",
+        }]
+    self.tools = [t for t in self.tools if t["function"]["name"] != "view_pages"]
+    self.vision_off = True
+    return found
 
   def use_responses(self, error: str) -> bool:
     """Switches to the Responses API if a Chat Completions 400 points there.
@@ -1301,13 +2049,16 @@ class Agent:
     Returns:
       Estimated number of tokens in `self.messages`.
     """
-    return (
-        sum(
-            len(json.dumps({k: v for k, v in m.items() if k != "output_items"}))
-            for m in self.messages
-        )
-        // 4
-    )
+    total = 0
+    for m in self.messages:
+      kept = {k: v for k, v in m.items() if k != "output_items"}
+      images = image_parts(kept.get("content"))
+      if images:
+        kept["content"] = [
+            p for p in kept["content"] if p.get("type") != "image_url"
+        ]
+      total += len(json.dumps(kept)) // 4 + images * IMAGE_TOKENS
+    return total
 
   async def stream(
       self,
@@ -1315,6 +2066,7 @@ class Agent:
       tool_choice: str,
       reserve: float,
       head: str | None = None,
+      tools: list[dict[str, Any]] | None = None,
   ) -> Reply:
     """Streams a single chat completion call up to `reserve` seconds before end.
 
@@ -1337,16 +2089,18 @@ class Agent:
     left = self.session.time_left()
     self.max_output = self.output_limit()
     reply = Reply()
+    tools = self.tools if tools is None else tools
+    # a call without tools (the reviewer) sends neither tools nor tool_choice
+    offer = {"tools": tools, "tool_choice": tool_choice} if tools else {}
 
     async def read():
       if self.responses:
-        await self.respond(reply, messages, tool_choice)
+        await self.respond(reply, messages, tool_choice, tools)
         return
       stream = await client.chat.completions.create(
           model=MODEL,
           messages=marked(messages),
-          tools=self.tools,
-          tool_choice=tool_choice,
+          **offer,
           stream=True,
           stream_options={"include_usage": True},
           **self.effort,
@@ -1397,7 +2151,11 @@ class Agent:
     return reply
 
   async def respond(
-      self, reply: Reply, messages: list[dict[str, Any]], tool_choice: str
+      self,
+      reply: Reply,
+      messages: list[dict[str, Any]],
+      tool_choice: str,
+      tools: list[dict[str, Any]] | None = None,
   ) -> None:
     """Streams a single Responses API call into `reply`.
 
@@ -1417,14 +2175,22 @@ class Agent:
       StreamBadRequest: If the stream reports a non-retryable bad request.
     """
     effort = self.effort.get("reasoning_effort")
+    tools = self.tools if tools is None else tools
+    offer = (
+        {
+            "tools": [
+                {"type": "function", **t["function"], "strict": False}
+                for t in tools
+            ],
+            "tool_choice": tool_choice,
+        }
+        if tools
+        else {}
+    )
     stream = await client.responses.create(
         model=MODEL,
         input=response_input(messages),
-        tools=[
-            {"type": "function", **t["function"], "strict": False}
-            for t in self.tools
-        ],
-        tool_choice=tool_choice,
+        **offer,
         stream=True,
         store=False,
         include=["reasoning.encrypted_content"],
@@ -1493,6 +2259,10 @@ class Agent:
         )
         or 0
     )
+    self.totals["calls"] += 1
+    self.totals["input"] += usage.prompt_tokens or 0
+    self.totals["cached"] += cached
+    self.totals["output"] += usage.completion_tokens or 0
     await self.session.usage(
         MODEL, usage.prompt_tokens or 0, usage.completion_tokens or 0, cached
     )
@@ -1520,11 +2290,27 @@ class Agent:
         return clip(await server.call(t["name"], args))
       if name == "mcp_find":
         return self.find_mcp(str(args.get("query", "")))
+      if name == "notes" and DOC_TOOLS:
+        return clip(self.note(str(args.get("action", "")),
+                              str(args.get("text") or "")))
       handler = {
           "bash": self.bash,
           "read_file": self.read_file,
           "write_file": self.write_file,
           "edit_file": self.edit_file,
+          **(
+              {
+                  "read_document": self.read_document,
+                  "write_office": self.write_office,
+              }
+              if DOC_TOOLS
+              else {}
+          ),
+          **(
+              {"view_pages": self.view_pages}
+              if VISION and not self.vision_off
+              else {}
+          ),
       }.get(name)
       return (
           clip(await handler(**args))
@@ -1709,9 +2495,15 @@ class Agent:
       cut -= 1
     if cut < 10:  # too few turns to be worth a notes call
       return bool(cuts)
+    older = [
+        {**m, "content": [p for p in m["content"] if p.get("type") == "text"]}
+        if image_parts(m.get("content"))
+        else m
+        for m in self.messages[:cut]
+    ]
     try:
       notes = await self.stream(
-          self.messages[:cut] + [{"role": "user", "content": SUMMARY_PROMPT}],
+          older + [{"role": "user", "content": SUMMARY_PROMPT}],
           "none",
           self.finish_margin,
       )
@@ -1742,6 +2534,11 @@ class Agent:
                 "Your notes on the work so far (earlier "
                 "turns were removed to save context):\n"
                 + text
+                + (
+                    "\n\nYour saved notes (notes tool):\n" + self.notes
+                    if self.notes
+                    else ""
+                )
             ),
         }]
         + self.messages[cut:]
@@ -1793,6 +2590,10 @@ async def solve(session: taskbridge.Session) -> str:
       f" {len(session.mcp_servers)} MCP server(s)",
       file=sys.stderr,
   )
+  if TIME_LIMIT_SEC > 0:
+    cap = time.monotonic() + TIME_LIMIT_SEC
+    session.deadline = cap if session.deadline is None else min(
+        session.deadline, cap)
   return await Agent(session).run()
 
 

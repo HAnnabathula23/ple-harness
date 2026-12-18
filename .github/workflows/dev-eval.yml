@@ -1,0 +1,164 @@
+# Runs dev-set tasks on GitHub-hosted runners, which are free on public
+# repositories (4 vCPU, 16 GB), with a free OpenAI-compatible model in place of
+# the google-cloud model that Stage 2 uses. Each task is its own job.
+#
+# The run folders hold competition data, which must not be redistributed, so
+# they are encrypted with RESULTS_PASSPHRASE before upload, and the public log
+# shows only scores. Fetch and decrypt them with ci/collect.sh.
+#
+# Repository secrets: MODEL_API_KEY (the model endpoint's key), HF_TOKEN (read
+# access to the dataset), RESULTS_PASSPHRASE (20+ random characters, kept by
+# you), and optionally JUDGE_BASE_URL, JUDGE_API_KEY, JUDGE_MODEL (otherwise
+# the run's own model judges the rubric tasks).
+name: dev-eval
+
+on:
+  workflow_dispatch:
+    inputs:
+      label:
+        description: Run label, e.g. R1-full
+        required: true
+      tasks:
+        description: all, checks, checks-judge, rubric, or comma-separated task ids
+        default: checks
+      env:
+        description: Harness switches to override, e.g. REVIEWER=0 VERIFY_ROUNDS=0
+        default: ""
+      model:
+        description: Model id at the endpoint
+        default: openai/gpt-oss-120b
+      base_url:
+        description: OpenAI-compatible endpoint
+        default: https://integrate.api.nvidia.com/v1
+      parallel:
+        description: Tasks at once (they share one model key and its rate limit)
+        default: "6"
+
+permissions:
+  contents: read
+
+env:
+  PLE_REPO: https://github.com/google-research/ple
+  PLE_COMMIT: 5cf736f8b6e6f28eea71cae52de0c3bedaa88fa2
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      tasks: ${{ steps.select.outputs.tasks }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: entry
+          persist-credentials: false
+      - name: Fetch the kit
+        run: |
+          git init -q ple
+          git -C ple fetch -q --depth 1 "$PLE_REPO" "$PLE_COMMIT"
+          git -C ple checkout -q FETCH_HEAD
+      - id: select
+        env:
+          SPEC: ${{ inputs.tasks }}
+        run: echo "tasks=$(python3 entry/ci/select_tasks.py ple/eval/dev_set.yaml "$SPEC")" >> "$GITHUB_OUTPUT"
+
+  run:
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    strategy:
+      fail-fast: false
+      max-parallel: ${{ fromJSON(inputs.parallel) }}
+      matrix:
+        task: ${{ fromJSON(needs.plan.outputs.tasks) }}
+    steps:
+      - name: Make room for task images
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          sudo docker image prune -af > /dev/null
+          # move Docker's data to /mnt when that disk has more room
+          root=$(df --output=avail / | tail -1)
+          mnt=$(df --output=avail /mnt 2>/dev/null | tail -1 || echo 0)
+          if [ "${mnt:-0}" -gt "$root" ]; then
+            sudo systemctl stop docker docker.socket
+            cfg=/etc/docker/daemon.json
+            [ -s $cfg ] || echo '{}' | sudo tee $cfg > /dev/null
+            sudo jq '. + {"data-root": "/mnt/docker"}' $cfg | sudo tee $cfg.new > /dev/null
+            sudo mv $cfg.new $cfg
+            sudo systemctl start docker
+          fi
+          df -h / /mnt
+          nproc && free -g
+
+      - uses: actions/checkout@v4
+        with:
+          path: entry
+          persist-credentials: false
+
+      - name: Fetch the kit
+        run: |
+          git init -q ple
+          git -C ple fetch -q --depth 1 "$PLE_REPO" "$PLE_COMMIT"
+          git -C ple checkout -q FETCH_HEAD
+
+      - name: Install uv and Harbor
+        run: |
+          pipx install uv
+          uv tool install harbor==0.20.0 --with websockets
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Point the entry at the dev model
+        env:
+          MODEL: ${{ inputs.model }}
+          BASE_URL: ${{ inputs.base_url }}
+          OVERRIDES: ${{ inputs.env }}
+        # 4 hours for the harness leaves time for image builds and grading
+        # within GitHub's 6-hour job limit
+        run: |
+          python3 entry/ci/dev_config.py entry/submission.yaml --model "$MODEL" \
+            --base-url "$BASE_URL" --env "TIME_LIMIT_SEC=14400 $OVERRIDES"
+          grep -E '^(model_|  [A-Z_]+:)' entry/submission.yaml
+
+      - name: Run the task (output goes to the encrypted bundle only)
+        env:
+          TASK: ${{ matrix.task }}
+          MODEL_API_KEY: ${{ secrets.MODEL_API_KEY }}
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          JUDGE_BASE_URL: ${{ secrets.JUDGE_BASE_URL }}
+          JUDGE_API_KEY: ${{ secrets.JUDGE_API_KEY }}
+          JUDGE_MODEL: ${{ secrets.JUDGE_MODEL }}
+        run: |
+          umask 077
+          : > local.env
+          for k in MODEL_API_KEY HF_TOKEN JUDGE_BASE_URL JUDGE_API_KEY JUDGE_MODEL; do
+            if [ -n "${!k}" ]; then printf '%s=%s\n' "$k" "${!k}" >> local.env; fi
+            unset "$k"
+          done
+          cd ple
+          set +e
+          uv run python eval/run.py ../entry --env-file ../local.env \
+            --tasks "$TASK" --out ../run --attempts 2 > ../run.log 2>&1
+          echo "eval/run.py exited with $?"
+
+      - name: Scores
+        if: always()
+        run: |
+          python3 entry/ci/summary.py run/results.json | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Encrypt the run folder
+        if: always()
+        env:
+          RESULTS_PASSPHRASE: ${{ secrets.RESULTS_PASSPHRASE }}
+          TASK: ${{ matrix.task }}
+        run: |
+          rm -f local.env
+          sudo chown -R "$(id -u):$(id -g)" run 2> /dev/null || true
+          entry/ci/pack.sh run run.log "$TASK.tgz.enc"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ${{ inputs.label }}-${{ matrix.task }}
+          path: ${{ matrix.task }}.tgz.enc
+          retention-days: 30
+          if-no-files-found: warn

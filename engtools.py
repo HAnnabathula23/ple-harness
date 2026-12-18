@@ -1,0 +1,572 @@
+# Copyright 2026 The ple-harness authors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Document tools that run in the harness container, not the task container.
+
+The task container may not have PDF, Office or image libraries, so the harness
+reads a file's bytes over the serve protocol and converts them here:
+
+- `to_text(name, data, ...)`: PDF, Word, Excel, PowerPoint, e-mail and plain
+  text files as text, page by page or sheet by sheet.
+- `render(name, data, ...)`: PDF pages or images as PNG data URLs for a vision
+  model, with an optional crop to zoom into part of a drawing.
+- `markdown_to_docx(text)` and `sheets_to_xlsx(spec)`: real Office files from
+  plain content, for task containers without python-docx or openpyxl.
+
+Every function takes and returns plain values so it can be tested on its own.
+"""
+
+from __future__ import annotations
+
+import base64
+import csv
+import datetime
+import email
+import email.policy
+import io
+import json
+import re
+from typing import Any
+
+TEXT_EXT = {
+    ".txt", ".md", ".csv", ".tsv", ".json", ".yaml", ".yml", ".py", ".xml",
+    ".html", ".htm", ".ifc", ".dxf", ".log", ".ini", ".cfg", ".toml", ".sql",
+    ".tex", ".js", ".ts", ".sh", ".inp", ".out", ".dat", ".fds", ".csv~",
+}
+IMAGE_EXT = {".png", ".jpg", ".jpeg", ".gif", ".bmp", ".tif", ".tiff", ".webp"}
+# A rendered image's longest side, in pixels: enough to read drawing text
+# without sending more than a vision model downsamples to anyway.
+MAX_SIDE = 1568
+
+
+def ext(name: str) -> str:
+  m = re.search(r"(\.[A-Za-z0-9~]+)$", name)
+  return m.group(1).lower() if m else ""
+
+
+def parse_pages(spec: Any, count: int, default_max: int) -> list[int]:
+  """Turns "1-3,7" (1-based) into 0-based page indexes within `count`.
+
+  Args:
+    spec: A string such as "2", "1-5" or "1-3,8", an integer, or None/"" for
+      the first `default_max` pages.
+    count: Number of pages in the document.
+    default_max: How many pages an empty spec selects.
+
+  Returns:
+    Sorted unique 0-based page indexes.
+  """
+  if spec in (None, "", "all"):
+    return list(range(min(count, default_max if spec != "all" else count)))
+  out: set[int] = set()
+  for part in str(spec).replace(" ", "").split(","):
+    if not part:
+      continue
+    if "-" in part:
+      a, b = part.split("-", 1)
+      lo = int(a) if a else 1
+      hi = int(b) if b else count
+      out.update(range(max(lo, 1) - 1, min(hi, count)))
+    else:
+      n = int(part)
+      if 1 <= n <= count:
+        out.add(n - 1)
+  return sorted(out)
+
+
+def _cell(value: Any) -> str:
+  if value is None:
+    return ""
+  if isinstance(value, float):
+    return f"{value:.10g}"
+  if isinstance(value, (datetime.datetime, datetime.date)):
+    return value.isoformat()
+  return str(value).replace("\t", " ").replace("\n", " ")
+
+
+def pdf_text(data: bytes, pages: Any = None) -> str:
+  import pypdfium2 as pdfium  # pylint: disable=g-import-not-at-top
+
+  pdf = pdfium.PdfDocument(data)
+  try:
+    count = len(pdf)
+    chosen = parse_pages(pages, count, 40)
+    parts = [f"[PDF, {count} pages; showing {len(chosen)}]"]
+    sparse = 0
+    for i in chosen:
+      page = pdf[i]
+      text = page.get_textpage().get_text_range()
+      text = re.sub(r"[ \t]+\n", "\n", text.replace("\r\n", "\n")).strip()
+      if len(text) < 80:
+        sparse += 1
+      parts.append(f"--- page {i + 1} ---\n{text or '(no text layer)'}")
+    if chosen and sparse >= max(1, len(chosen) // 2):
+      parts.append(
+          "[little or no text on some pages: they may be drawings or scans;"
+          " look at them with view_pages]"
+      )
+    if len(chosen) < count:
+      parts.append(
+          f"[pages not shown: ask for them with pages=, e.g. pages='"
+          f"{chosen[-1] + 2 if chosen else 1}-{count}']"
+      )
+    return "\n".join(parts)
+  finally:
+    pdf.close()
+
+
+def docx_text(data: bytes) -> str:
+  import docx  # pylint: disable=g-import-not-at-top
+  from docx.table import Table  # pylint: disable=g-import-not-at-top
+  from docx.text.paragraph import Paragraph  # pylint: disable=g-import-not-at-top
+
+  doc = docx.Document(io.BytesIO(data))
+  out = []
+  for section in doc.sections[:1]:
+    header = "\n".join(p.text for p in section.header.paragraphs if p.text)
+    if header.strip():
+      out.append(f"[header] {header.strip()}")
+  body = doc.element.body
+  tables = 0
+  for child in body.iterchildren():
+    tag = child.tag.rsplit("}", 1)[-1]
+    if tag == "p":
+      p = Paragraph(child, doc)
+      text = p.text.strip()
+      if not text:
+        continue
+      style = (p.style.name if p.style is not None else "") or ""
+      if style.lower().startswith("heading"):
+        level = re.sub(r"\D", "", style) or "1"
+        out.append(f"{'#' * min(int(level), 6)} {text}")
+      elif "list" in style.lower():
+        out.append(f"- {text}")
+      else:
+        out.append(text)
+    elif tag == "tbl":
+      tables += 1
+      table = Table(child, doc)
+      out.append(f"[table {tables}]")
+      for row in table.rows:
+        cells = []
+        for cell in row.cells:
+          t = cell.text.strip().replace("\n", " ")
+          if not cells or cells[-1] != t:  # merged cells repeat their text
+            cells.append(t)
+        out.append(" | ".join(cells))
+  comments = _docx_comments(data)
+  if comments:
+    out.append("[comments]\n" + comments)
+  return "\n".join(out) or "(empty document)"
+
+
+def _docx_comments(data: bytes) -> str:
+  import zipfile  # pylint: disable=g-import-not-at-top
+
+  try:
+    with zipfile.ZipFile(io.BytesIO(data)) as z:
+      if "word/comments.xml" not in z.namelist():
+        return ""
+      xml = z.read("word/comments.xml").decode("utf-8", "replace")
+  except (zipfile.BadZipFile, KeyError):
+    return ""
+  items = re.findall(r"<w:comment\b([^>]*)>(.*?)</w:comment>", xml, re.S)
+  lines = []
+  for attrs, body in items:
+    author = re.search(r'w:author="([^"]*)"', attrs)
+    text = " ".join(re.findall(r"<w:t[^>]*>([^<]*)</w:t>", body))
+    lines.append(f"- {author.group(1) if author else '?'}: {text}")
+  return "\n".join(lines)
+
+
+def xlsx_text(
+    data: bytes, sheet: str | None = None, max_rows: int = 400,
+    formulas: bool = False,
+) -> str:
+  import openpyxl  # pylint: disable=g-import-not-at-top
+
+  wb = openpyxl.load_workbook(
+      io.BytesIO(data), data_only=not formulas, read_only=True
+  )
+  try:
+    names = wb.sheetnames
+    chosen = [s for s in names if sheet in (None, "", s)] or names
+    out = [f"[workbook sheets: {', '.join(names)}]"]
+    if sheet and sheet not in names:
+      out.append(f"[no sheet named {sheet!r}; showing all]")
+    for name in chosen:
+      ws = wb[name]
+      try:
+        dims = ws.calculate_dimension()
+      except (ValueError, AttributeError):
+        dims = "unknown size"
+      out.append(f"=== sheet {name!r} ({dims}) ===")
+      shown = 0
+      for r, row in enumerate(ws.iter_rows(values_only=True), start=1):
+        if all(v is None for v in row):
+          continue
+        cells = [_cell(v) for v in row]
+        while cells and cells[-1] == "":
+          cells.pop()
+        out.append(f"{r}\t" + "\t".join(cells))
+        shown += 1
+        if shown >= max_rows:
+          out.append(
+              f"[stopped after {max_rows} rows; pass max_rows to see more]"
+          )
+          break
+    if not formulas:
+      out.append(
+          "[values as last saved; pass formulas=true to see the formulas]"
+      )
+    return "\n".join(out)
+  finally:
+    wb.close()
+
+
+def pptx_text(data: bytes) -> str:
+  import pptx  # pylint: disable=g-import-not-at-top
+
+  pres = pptx.Presentation(io.BytesIO(data))
+  out = []
+  for n, slide in enumerate(pres.slides, start=1):
+    out.append(f"--- slide {n} ---")
+    for shape in slide.shapes:
+      if shape.has_text_frame and shape.text_frame.text.strip():
+        out.append(shape.text_frame.text.strip())
+      if getattr(shape, "has_table", False) and shape.has_table:
+        for row in shape.table.rows:
+          out.append(" | ".join(c.text.strip() for c in row.cells))
+    if slide.has_notes_slide:
+      notes = slide.notes_slide.notes_text_frame.text.strip()
+      if notes:
+        out.append(f"[notes] {notes}")
+  return "\n".join(out) or "(empty presentation)"
+
+
+def eml_text(data: bytes) -> str:
+  msg = email.message_from_bytes(data, policy=email.policy.default)
+  out = [
+      f"{h}: {msg[h]}"
+      for h in ("From", "To", "Cc", "Date", "Subject")
+      if msg[h]
+  ]
+  attachments = []
+  body = None
+  for part in msg.walk():
+    if part.is_multipart():
+      continue
+    filename = part.get_filename()
+    if filename:
+      payload = part.get_payload(decode=True) or b""
+      attachments.append(f"{filename} ({len(payload)} bytes)")
+    elif body is None and part.get_content_type() in (
+        "text/plain",
+        "text/html",
+    ):
+      body = part.get_content()
+      if part.get_content_type() == "text/html":
+        body = re.sub(r"<[^>]+>", " ", body)
+  out.append("")
+  out.append((body or "").strip() or "(no text body)")
+  if attachments:
+    out.append("\n[attachments: " + "; ".join(attachments) + "]")
+  return "\n".join(out)
+
+
+def to_text(
+    name: str,
+    data: bytes,
+    pages: Any = None,
+    sheet: str | None = None,
+    max_rows: int = 400,
+    formulas: bool = False,
+) -> str:
+  """Converts a document's bytes to text according to its file extension.
+
+  Args:
+    name: File name or path (its extension picks the converter).
+    data: The file's bytes.
+    pages: For PDFs, which pages ("1-5,9"); default the first 40.
+    sheet: For workbooks, one sheet's name; default all.
+    max_rows: For workbooks, rows shown per sheet.
+    formulas: For workbooks, show formulas instead of saved values.
+
+  Returns:
+    The document's text, or a note saying why it could not be read.
+  """
+  kind = ext(name)
+  if data[:5] == b"%PDF-" or kind == ".pdf":
+    return pdf_text(data, pages)
+  if kind in (".docx", ".docm", ".dotx"):
+    return docx_text(data)
+  if kind in (".xlsx", ".xlsm", ".xltx"):
+    return xlsx_text(data, sheet, max_rows, formulas)
+  if kind in (".pptx", ".pptm"):
+    return pptx_text(data)
+  if kind == ".eml":
+    return eml_text(data)
+  if kind in IMAGE_EXT:
+    return f"{name} is an image ({len(data)} bytes): look at it with view_pages"
+  if kind in (".xls", ".doc", ".ppt", ".odt", ".ods", ".odp", ".dwg"):
+    return (
+        f"{name} is a legacy or binary format this tool does not read; try"
+        " converting it in the container (e.g. soffice --headless --convert-to"
+        " pdf) if a converter is installed"
+    )
+  if kind in (".tsv", ".csv") or kind in TEXT_EXT or b"\0" not in data[:8192]:
+    text = data.decode("utf-8", "replace")
+    if kind == ".json":
+      try:
+        text = json.dumps(json.loads(text), indent=1)[: len(text) * 2]
+      except ValueError:
+        pass
+    return text or "(empty file)"
+  return (
+      f"{name} is a binary file ({len(data)} bytes) of a type this tool does"
+      " not read; inspect it with bash"
+  )
+
+
+def _png_data_url(image: Any) -> str:
+  image = image.convert("RGB") if image.mode not in ("RGB", "L") else image
+  w, h = image.size
+  scale = min(1.0, MAX_SIDE / max(w, h))
+  if scale < 1.0:
+    image = image.resize((max(1, int(w * scale)), max(1, int(h * scale))))
+  buf = io.BytesIO()
+  image.save(buf, format="PNG", optimize=True)
+  return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
+
+
+def _crop(image: Any, crop: Any) -> Any:
+  """Crops `image` to `crop` = [x0, y0, x1, y1] as fractions of its size."""
+  if not crop:
+    return image
+  try:
+    x0, y0, x1, y1 = (min(1.0, max(0.0, float(v))) for v in crop)
+  except (TypeError, ValueError):
+    return image
+  if x1 <= x0 or y1 <= y0:
+    return image
+  w, h = image.size
+  return image.crop((int(x0 * w), int(y0 * h), int(x1 * w), int(y1 * h)))
+
+
+def render(
+    name: str, data: bytes, pages: Any = None, crop: Any = None,
+    max_images: int = 4,
+) -> tuple[list[str], str]:
+  """Renders PDF pages or an image as PNG data URLs for a vision model.
+
+  A crop renders the page at a higher resolution first, so zooming into a
+  quarter of a drawing sheet shows its small text legibly.
+
+  Args:
+    name: File name (its extension and magic bytes pick the renderer).
+    data: The file's bytes.
+    pages: For PDFs, which pages ("1-2"); default the first.
+    crop: Optional [x0, y0, x1, y1] fractions of the page to keep.
+    max_images: The most images to return.
+
+  Returns:
+    (data URLs, a text note describing what was rendered).
+  """
+  from PIL import Image  # pylint: disable=g-import-not-at-top
+
+  if data[:5] == b"%PDF-" or ext(name) == ".pdf":
+    import pypdfium2 as pdfium  # pylint: disable=g-import-not-at-top
+
+    pdf = pdfium.PdfDocument(data)
+    try:
+      count = len(pdf)
+      chosen = parse_pages(pages or "1", count, 1)[:max_images]
+      urls = []
+      for i in chosen:
+        page = pdf[i]
+        w, h = page.get_size()
+        frac = 1.0
+        if crop:
+          try:
+            frac = max(
+                0.05,
+                max(float(crop[2]) - float(crop[0]),
+                    float(crop[3]) - float(crop[1])),
+            )
+          except (TypeError, ValueError, IndexError):
+            frac = 1.0
+        # render so that the kept region's longest side is about MAX_SIDE px
+        scale = min(8.0, MAX_SIDE / (max(w, h) * frac))
+        image = page.render(scale=scale).to_pil()
+        urls.append(_png_data_url(_crop(image, crop)))
+      note = (
+          f"rendered page(s) {', '.join(str(i + 1) for i in chosen)} of"
+          f" {count}" + (f", cropped to {list(crop)}" if crop else "")
+      )
+      return urls, note
+    finally:
+      pdf.close()
+  image = Image.open(io.BytesIO(data))
+  image.load()
+  return [_png_data_url(_crop(image, crop))], (
+      f"image {image.size[0]}x{image.size[1]}"
+      + (f", cropped to {list(crop)}" if crop else "")
+  )
+
+
+# --- writing Office files -----------------------------------------------------
+
+_INLINE = re.compile(r"(\*\*[^*]+\*\*|\*[^*]+\*|`[^`]+`)")
+
+
+def _runs(paragraph: Any, text: str) -> None:
+  for piece in _INLINE.split(text):
+    if not piece:
+      continue
+    if piece.startswith("**") and piece.endswith("**") and len(piece) > 4:
+      paragraph.add_run(piece[2:-2]).bold = True
+    elif piece.startswith("*") and piece.endswith("*") and len(piece) > 2:
+      paragraph.add_run(piece[1:-1]).italic = True
+    elif piece.startswith("`") and piece.endswith("`") and len(piece) > 2:
+      paragraph.add_run(piece[1:-1]).font.name = "Consolas"
+    else:
+      paragraph.add_run(piece)
+
+
+def markdown_to_docx(text: str) -> bytes:
+  """Builds a .docx from simple Markdown.
+
+  Supports `#` headings, paragraphs, `-`/`*` and `1.` lists, pipe tables,
+  `---` page breaks, and **bold**, *italic* and `code` inline.
+
+  Args:
+    text: Markdown source.
+
+  Returns:
+    The .docx file's bytes.
+  """
+  import docx  # pylint: disable=g-import-not-at-top
+  from docx.enum.text import WD_BREAK  # pylint: disable=g-import-not-at-top
+
+  doc = docx.Document()
+  lines = text.replace("\r\n", "\n").split("\n")
+  i = 0
+  para: list[str] = []
+
+  def flush():
+    if para:
+      _runs(doc.add_paragraph(), " ".join(s.strip() for s in para))
+      para.clear()
+
+  while i < len(lines):
+    line = lines[i]
+    stripped = line.strip()
+    if not stripped:
+      flush()
+    elif re.match(r"^#{1,6}\s", stripped):
+      flush()
+      level = len(stripped) - len(stripped.lstrip("#"))
+      doc.add_heading(stripped[level:].strip(), level=min(level, 4))
+    elif stripped in ("---", "***", "\\pagebreak"):
+      flush()
+      doc.add_paragraph().add_run().add_break(WD_BREAK.PAGE)
+    elif stripped.startswith("|"):
+      flush()
+      rows = []
+      while i < len(lines) and lines[i].strip().startswith("|"):
+        cells = [c.strip() for c in lines[i].strip().strip("|").split("|")]
+        if not all(re.fullmatch(r":?-{2,}:?", c) for c in cells if c):
+          rows.append(cells)
+        i += 1
+      if rows:
+        width = max(len(r) for r in rows)
+        table = doc.add_table(rows=len(rows), cols=width)
+        table.style = "Table Grid"
+        for r, row in enumerate(rows):
+          for c in range(width):
+            cell = table.cell(r, c)
+            cell.text = ""
+            _runs(cell.paragraphs[0], row[c] if c < len(row) else "")
+            if r == 0:
+              for run in cell.paragraphs[0].runs:
+                run.bold = True
+      continue
+    elif re.match(r"^[-*+]\s", stripped):
+      flush()
+      _runs(doc.add_paragraph(style="List Bullet"), stripped[2:].strip())
+    elif re.match(r"^\d+[.)]\s", stripped):
+      flush()
+      _runs(
+          doc.add_paragraph(style="List Number"),
+          re.sub(r"^\d+[.)]\s", "", stripped),
+      )
+    else:
+      para.append(line)
+    i += 1
+  flush()
+  buf = io.BytesIO()
+  doc.save(buf)
+  return buf.getvalue()
+
+
+def sheets_to_xlsx(spec: Any) -> bytes:
+  """Builds a .xlsx workbook.
+
+  Args:
+    spec: {"sheets": [{"name": str, "rows": [[cell, ...], ...],
+      "widths": [number, ...] (optional), "bold_header": bool}]}, or a single
+      sheet's rows as a list of lists. A cell that is a string starting with
+      "=" is written as a formula. A CSV string is also accepted as one sheet.
+
+  Returns:
+    The .xlsx file's bytes.
+  """
+  import openpyxl  # pylint: disable=g-import-not-at-top
+  from openpyxl.styles import Font  # pylint: disable=g-import-not-at-top
+
+  if isinstance(spec, str):
+    try:
+      spec = json.loads(spec)
+    except ValueError:
+      spec = {"sheets": [{"name": "Sheet1",
+                          "rows": list(csv.reader(io.StringIO(spec)))}]}
+  if isinstance(spec, list):
+    spec = {"sheets": [{"name": "Sheet1", "rows": spec}]}
+  sheets = spec.get("sheets") if isinstance(spec, dict) else None
+  if not sheets:
+    raise ValueError('expected {"sheets": [{"name": ..., "rows": [[...]]}]}')
+  wb = openpyxl.Workbook()
+  wb.remove(wb.active)
+  for n, sheet in enumerate(sheets, start=1):
+    ws = wb.create_sheet(str(sheet.get("name") or f"Sheet{n}")[:31])
+    for row in sheet.get("rows") or []:
+      ws.append([_xl_value(v) for v in row])
+    if sheet.get("bold_header", True) and ws.max_row >= 1:
+      for cell in ws[1]:
+        cell.font = Font(bold=True)
+    for c, width in enumerate(sheet.get("widths") or [], start=1):
+      ws.column_dimensions[openpyxl.utils.get_column_letter(c)].width = width
+  buf = io.BytesIO()
+  wb.save(buf)
+  return buf.getvalue()
+
+
+def _xl_value(value: Any) -> Any:
+  if isinstance(value, str):
+    s = value.strip()
+    if re.fullmatch(r"-?\d+", s) and len(s) < 16 and not s.startswith("0"):
+      return int(s)
+    if re.fullmatch(r"-?\d*\.\d+(e-?\d+)?", s, re.I):
+      return float(s)
+  return value
