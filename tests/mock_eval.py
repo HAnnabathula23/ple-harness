@@ -60,6 +60,15 @@ def local(path: str) -> str:
   return SB + os.path.normpath(os.path.join("/app", path))
 
 
+def inside(data: bytes, path: str) -> bytes:
+  """Points a script's /app and /tmp paths into the sandbox, as in commands."""
+  if not path.endswith((".py", ".sh")):
+    return data
+  text = data.decode("utf-8", "surrogateescape")
+  text = MAP.sub(lambda m: SB + m.group(0), text)
+  return text.encode("utf-8", "surrogateescape")
+
+
 def sandboxed(cmd: str) -> list[str]:
   """Wraps a bash command so it cannot write outside SB or use the network."""
   if sys.platform == "darwin" and shutil.which("sandbox-exec"):
@@ -233,6 +242,8 @@ async def evaluate(port: int, instruction: str) -> dict:
                              capture_output=True, text=True, env=EXEC_ENV,
                              timeout=msg.get("timeout_sec") or 120)
           out = (p.stdout + p.stderr).replace(SB, "")
+          if LIVE and p.returncode:  # the live task is made up: safe to print
+            print(f"  exit {p.returncode}: {out[-600:]}", flush=True)
           reply.update(exit_code=p.returncode, output=out[:100000],
                        truncated=len(out) > 100000, timed_out=False)
         except subprocess.TimeoutExpired:
@@ -240,7 +251,10 @@ async def evaluate(port: int, instruction: str) -> dict:
                        timed_out=True)
       elif kind == "read_file":
         try:
-          data = open(local(msg["path"]), "rb").read()
+          with open(local(msg["path"]), "rb") as f:
+            data = f.read()
+          if msg["path"].endswith((".py", ".sh")):
+            data = data.replace(SB.encode(), b"")
           reply.update(ok=True, size=len(data), truncated=False,
                        content_b64=base64.b64encode(data).decode())
         except OSError as exc:
@@ -249,7 +263,7 @@ async def evaluate(port: int, instruction: str) -> dict:
         path = local(msg["path"])
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "ab" if msg.get("append") else "wb") as f:
-          f.write(base64.b64decode(msg["content_b64"]))
+          f.write(inside(base64.b64decode(msg["content_b64"]), path))
         reply.update(ok=True, size=os.path.getsize(path))
       else:
         reply.update(ok=False, error=f"unsupported request {kind}")
