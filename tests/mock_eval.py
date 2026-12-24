@@ -5,8 +5,9 @@ local sandbox folder (paths under /app and /tmp are mapped into it).
 
 Scripted mode (default) also starts a scripted OpenAI-compatible model server
 and checks the flow the harness adds on top of custom-openai: workspace probe,
-document tools, page images, the verification round, the reviewer call and a
-rate-limit retry.
+the sweep for superseded requirements, document tools and search, page images,
+the verification round with its file checks, the auditor, the final file gate
+and a rate-limit retry.
 
 Live mode (--live) points the harness at a real OpenAI-compatible endpoint (a
 free API tier works) and gives it a small synthetic footing check, written for
@@ -92,7 +93,15 @@ def call(name, **args):
 def script(req: dict) -> tuple[str, list[dict]]:
   """Returns (text, tool calls) for one request."""
   messages = req["messages"]
-  if not req.get("tools"):
+  if "independent checking engineer" in messages[0]["content"]:
+    names = {t["function"]["name"] for t in req["tools"]}
+    assert names == {"read_file", "read_document", "search_documents"}, names
+    if messages[-1]["role"] == "user":
+      return "", [call("search_documents", query="allowable"),
+                  call("bash", command="touch /app/output/audit-was-here")]
+    tail = json.dumps(messages[-2:])
+    assert "addendum.txt: Addendum 1 supersedes" in tail, tail[:800]
+    assert "there is no tool named bash" in tail, tail[:800]
     return "1. The memo gives no basis for the 1.0 in allowable settlement.", []
   if req.get("tool_choice") == "none":
     return "Final summary (forced).", []
@@ -105,14 +114,19 @@ def script(req: dict) -> tuple[str, list[dict]]:
         call("bash", command="ls -R /app/files && mkdir -p /tmp/work && sleep 1"),
     ]
   if k == 1:
+    assert "possible_changes" in text and "supersedes note 4" in text, text
     return "", [
+        call("search_documents", query="exposure c|wind"),
         call("read_document", path="/app/files/plan.pdf"),
         call("view_pages", path="/app/files/plan.pdf", pages="1",
              crop=[0, 0, 0.5, 0.5]),
     ]
   if k == 2:
     assert '"image_url"' in text, "page image should follow the tool results"
+    assert "plan.pdf [page 2]: Page two" in json.dumps(messages), "search hit"
     return "", [
+        call("write_file", path="/app/output/result.json",
+             content='{"settlement_in": 0.82,}'),
         call("write_office", path="/app/output/memo.docx",
              content="# Memo\n\n| Footing | s (in) |\n|---|---|\n| F1 | 0.82 |\n\n"
                      "Conclusion: **acceptable**."),
@@ -123,7 +137,16 @@ def script(req: dict) -> tuple[str, list[dict]]:
     assert "check your work" in text, "verification prompt expected"
     assert "changed /app/output/memo.docx" in text, text[:2000]
     assert "allowable settlement" in text, "reviewer findings expected"
+    assert "BROKEN /app/output/result.json" in text, "file check expected"
+    assert "- /app/files/addendum.txt" in text, "coverage expected"
+    assert "- /app/files/plan.pdf" not in text, "plan.pdf was opened"
     return "", [call("read_document", path="/app/output/memo.docx")]
+  if k == 5:
+    return "Done, and checked.", []  # without fixing result.json
+  if k == 6:
+    assert "not usable yet" in text and "result.json" in text, text[:800]
+    return "", [call("write_file", path="/app/output/result.json",
+                     content='{"settlement_in": 0.82}')]
   return ("Deliverable: /app/output/memo.docx (settlement 0.82 in at F1 <"
           " 1.0 in allowable: acceptable)."), []
 
@@ -194,6 +217,8 @@ async def evaluate(port: int, instruction: str) -> dict:
       kind = msg.get("type")
       if kind == "log":
         log.append(msg["text"])
+        if LIVE:  # show progress: a live run can take an hour
+          print(time.strftime("%H:%M:%S"), log[-1], flush=True)
         continue
       if kind == "usage":
         usage.append(msg)
@@ -262,8 +287,8 @@ def live_files() -> None:
   for y, line in zip(range(740, 500, -20), [
       "SHEET S-001  FOUNDATION NOTES AND SCHEDULE  (BUILDING B, EAST PAD)",
       "1. Allowable bearing pressure: 150 kPa per geotechnical report GR-2.",
-      "   Bearing pressure is gross: include footing self-weight and soil",
-      "   overburden, taken as 18 kPa.",
+      "   Bearing pressure is gross: to the pressure from the column load, add",
+      "   18 kPa for footing self-weight and soil overburden together.",
       "2. Footings are square, sized in 0.1 m increments.",
       "",
       "FOOTING SCHEDULE",
@@ -321,6 +346,8 @@ def main() -> int:
   else:
     with open(local("/app/files/plan.pdf"), "wb") as f:
       f.write(make_pdf())
+    with open(local("/app/files/addendum.txt"), "w") as f:
+      f.write("Addendum 1 supersedes note 4: allowable settlement is 1.0 in.\n")
     model_port = free_port()
     server = http.server.ThreadingHTTPServer(("127.0.0.1", model_port),
                                              ModelHandler)
@@ -330,10 +357,10 @@ def main() -> int:
                MODEL_API_KEY="mock", REVIEWER="1")
     instruction = ("Verify the settlement of footing F1 using"
                    " /app/files/plan.pdf and write the memo to"
-                   " /app/output/memo.docx.")
+                   " /app/output/memo.docx and the value to"
+                   " /app/output/result.json.")
   harness = subprocess.Popen([sys.executable, os.path.join(ROOT, "serve.py")],
-                             env=env, cwd=ROOT, stderr=subprocess.PIPE,
-                             text=True)
+                             env=env, cwd=ROOT)
   started = time.time()
   try:
     for _ in range(100):
@@ -351,7 +378,8 @@ def main() -> int:
   log = result["log"]
   print("final message:", end.get("final_message") or end.get("message"))
   print(f"minutes: {(time.time() - started) / 60:.1f}")
-  print("log:", *log, sep="\n  ")
+  if not LIVE:
+    print("log:", *log, sep="\n  ")
   if LIVE:
     memo = text_of("/app/output/F1_bearing_memo.docx")
     answer = str(end.get("final_message")) + "\n" + memo
@@ -386,10 +414,16 @@ def main() -> int:
             t["function"]["name"] == "view_pages" for t in SEEN[0]["tools"]),
         "memo.docx written": os.path.getsize(
             local("/app/output/memo.docx")) > 0,
-        "reviewer call made without tools": any(
-            not s.get("tools") for s in SEEN if "messages" in s),
-        "one verification round, memo seen as changed": any(
-            "verification round 1: 1 changed files" in line for line in log),
+        "auditor answered after one search": "audit: 2 turn(s)" in log,
+        "auditor could not run commands": not os.path.exists(
+            local("/app/output/audit-was-here")),
+        "one verification round, both files seen as changed": any(
+            "verification round 1: 2 changed files, file problems, with review"
+            in line for line in log),
+        "file gate sent the agent back once": sum(
+            line.startswith("file gate:") for line in log) == 1,
+        "the broken file was fixed": json.load(
+            open(local("/app/output/result.json"))) == {"settlement_in": 0.82},
         "rate limit (429) retried": any(
             "model call failed" in line and "429" in line for line in log),
         "usage totals logged": any(line.startswith("usage totals")

@@ -1,0 +1,263 @@
+"""Tests for checks.py and the harness features built on it, without a model.
+
+Run: python tests/test_checks.py (or python -m pytest tests).
+"""
+
+import asyncio
+import io
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import zipfile
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+import openpyxl  # noqa: E402
+
+import checks  # noqa: E402
+import engtools  # noqa: E402
+import serve  # noqa: E402
+import taskbridge  # noqa: E402
+from test_engtools import make_pdf  # noqa: E402
+
+
+def archive(**files) -> bytes:
+  buf = io.BytesIO()
+  with zipfile.ZipFile(buf, "w") as z:
+    for name, data in files.items():
+      z.writestr(name.replace("__", "/").replace("_dot_", "."), data)
+  return buf.getvalue()
+
+
+def test_check_file_broken():
+  good_docx = engtools.markdown_to_docx("# Memo\n\nCapacity 12 kN, passes.")
+  for name, data, broken in [
+      ("a.json", b'{"a": 1}', False),
+      ("a.json", b'{"a": 1,}', True),
+      ("a.json", b"  \n", True),
+      ("a.py", b"x = 1\n", False),
+      ("a.py", b"def f(:\n", True),
+      ("pkg/__init__.py", b"", False),
+      ("a.zip", archive(a_dot_txt=b"x"), False),
+      ("a.zip", archive(a_dot_txt=b"x")[:-10], True),
+      ("a.docx", good_docx, False),
+      ("a.docx", b"# a Markdown file named docx", True),
+      ("a.pdf", make_pdf(), False),
+      ("a.pdf", b"not a pdf", True),
+      ("a.xml", b"<a><b/></a>", False),
+      ("a.xml", b"<a><b></a>", True),
+      ("a.ifc", b"ISO-10303-21;\nDATA;\n", True),
+      ("a.csv", b"a,b\n1,2\n", False),
+      ("a.bin", b"\0\1\2", False),
+  ]:
+    bad, _ = checks.check_file(name, data)
+    assert bool(bad) == broken, (name, data[:30], bad)
+
+
+def test_check_file_notes():
+  data = engtools.markdown_to_docx("# Memo\n\nDrift ratio: TBD")
+  bad, notes = checks.check_file("m.docx", data)
+  assert not bad and "leftovers" in notes[0]
+  book = engtools.sheets_to_xlsx(
+      {"sheets": [{"name": "S", "rows": [["a", "b"], [2, "=A2*2"]]}]})
+  bad, notes = checks.check_file("s.xlsx", book)
+  assert not bad and "1 formula cells have no saved value" in notes[0], notes
+  book = engtools.sheets_to_xlsx({"sheets": [{"name": "S", "rows": [[1]]}]})
+  assert checks.check_file("s.xlsx", book) == ([], [])
+
+
+def test_bad_formula():
+  good = [
+      "=A1*2", "=SUM(A1:B2)", "=-B1+3", "=A1%", '=IF(A1>=2,"x y","")',
+      "=NOW()", "=(A1+B1)/2", "=A1:B2 B2:C3", "='My Sheet'!A1+1",
+      "=IF(A1,,2)", "=INDEX(A1:A3,1):A5", "=1.5E+3*A1",
+      '=TEXT(A1,"0.0")&" kPa"', "=SUM((A1,B1))", "=A1^-2", "={1,2,3}",
+      "=PI()*D2^2/4", "=+A1", "=$C$3/1000", "=LOAD", "=A1=B1",
+      "=IF(AND(A1>1,B1<2),TRUE,FALSE)",
+  ]
+  bad = [
+      "=9.0 m^2", "=129.6 kN", "== Summary ==", "=1250/9.0 kPa", "=A1*",
+      "=3.0 x 3.0", "=", "=136.47 < 140 OK", "=(A1+)", "=see note 4",
+  ]
+  assert [f for f in good if checks.bad_formula(f)] == []
+  assert [f for f in bad if not checks.bad_formula(f)] == []
+
+
+def test_workbook_notes():
+  wb = openpyxl.Workbook()
+  wb.active.append(["Area", "=9.0 m^2", "9.0", "10.24", "129.6"])
+  buf = io.BytesIO()
+  wb.save(buf)
+  broken, notes = checks.check_file("/a/b.xlsx", buf.getvalue())
+  assert not broken  # a warning: an older copy must not replace the file
+  assert any("not valid formulas" in n and "B1" in n for n in notes), notes
+  assert any("numbers as text" in n for n in notes), notes
+
+
+def test_zip_drift():
+  data = archive(calc_dot_py=b"old", out__r_dot_json=b"{}")
+  crcs = {"/o/calc.py": checks.crc(b"new"), "/o/r.json": checks.crc(b"{}")}
+  drift = checks.zip_drift("/o/submission.zip", data, crcs)
+  assert len(drift) == 1 and "calc.py" in drift[0]
+
+
+def test_index():
+  index = checks.DocIndex()
+  index.add("/d/plan.pdf", engtools.to_text("plan.pdf", make_pdf()))
+  index.add("/d/a.txt", "Use 150 kPa.\nAddendum 1 supersedes: 140 kPa.\n" * 20)
+  hits = index.search("exposure c")
+  assert hits.startswith("/d/plan.pdf [page 2]: Page two"), hits
+  assert "[not shown: /d/a.txt (8 more)]" in index.search("kpa", per_file=32)
+  assert index.search("kPa. (") == ""  # an invalid pattern is plain text
+  assert "supersedes" in index.search(checks.CHANGE)
+  assert "Use 150" not in index.search(checks.CHANGE)
+  book = engtools.sheets_to_xlsx(
+      {"sheets": [{"name": "Loads", "rows": [["P", 1250]]}]})
+  index.add("/d/l.xlsx", engtools.to_text("l.xlsx", book))
+  assert "/d/l.xlsx [sheet 'Loads']" in index.search("1250")
+
+
+def make_ifc(path: str) -> None:
+  """A pipe through a wall, and two pipes that only touch it or each other."""
+  import ifcopenshell.api as api
+  import numpy as np
+
+  f = api.run("project.create_file", version="IFC4")
+  api.run("root.create_entity", f, ifc_class="IfcProject", name="T")
+  api.run("unit.assign_unit", f, length={"is_metric": True, "raw": "METERS"})
+  model = api.run("context.add_context", f, context_type="Model")
+  body = api.run("context.add_context", f, context_type="Model",
+                 context_identifier="Body", target_view="MODEL_VIEW",
+                 parent=model)
+  for cls, name, at, (x, y, z) in [
+      ("IfcWall", "W1", (5.0, 0.0, 0.0), (0.2, 4.0, 3.0)),
+      ("IfcPipeSegment", "P-clear", (0.0, 1.0, 2.0), (4.0, 0.1, 0.1)),
+      ("IfcPipeSegment", "P-touch", (4.0, 1.0, 2.0), (1.0, 0.1, 0.1)),
+      ("IfcPipeSegment", "P-through", (4.0, 2.0, 1.0), (3.0, 0.1, 0.1)),
+  ]:
+    e = api.run("root.create_entity", f, ifc_class=cls, name=name)
+    corner = f.createIfcAxis2Placement2D(
+        f.createIfcCartesianPoint((x / 2, y / 2)))
+    solid = f.createIfcExtrudedAreaSolid(
+        f.createIfcRectangleProfileDef("AREA", None, corner, x, y),
+        f.createIfcAxis2Placement3D(
+            f.createIfcCartesianPoint((0.0, 0.0, 0.0))),
+        f.createIfcDirection((0.0, 0.0, 1.0)), z)
+    api.run("geometry.assign_representation", f, product=e,
+            representation=f.createIfcShapeRepresentation(
+                body, "Body", "SweptSolid", [solid]))
+    m = np.eye(4)
+    m[:3, 3] = at
+    api.run("geometry.edit_object_placement", f, product=e, matrix=m)
+  f.write(path)
+
+
+def test_ifc():
+  with tempfile.TemporaryDirectory() as d:
+    path = os.path.join(d, "m.ifc")
+    make_ifc(path)
+    out = subprocess.run([sys.executable, checks.__file__, "--ifc", path],
+                         capture_output=True, text=True, check=True).stdout
+    report = json.loads(out.split("IFC_REPORT ")[1])
+    assert report["clash_count"] == 1, report
+    assert "P-through" in report["clashes"][0] and "W1" in report["clashes"][0]
+
+
+class FakeSession:
+  """Just enough of taskbridge.Session: files in a dict, cp and nothing else."""
+
+  def __init__(self, files):
+    self.files = dict(files)
+    self.instruction = "Write /app/output/r.json and /app/output/m.docx."
+    self.workdir = "/app"
+    self.limits = {}
+    self.logs = []
+
+  def time_left(self):
+    return 3600.0
+
+  async def log(self, text):
+    self.logs.append(text)
+
+  async def read_result(self, path):
+    if path not in self.files:
+      return {"ok": False, "error": f"no file {path}"}
+    data = self.files[path]
+    return {"ok": True, "size": len(data), "truncated": False,
+            "content_b64": __import__("base64").b64encode(data).decode()}
+
+  async def exec(self, command, timeout=0):
+    del timeout
+    for part in command.split(" && "):
+      words = part.split()
+      if words[0] == "cp":
+        if words[2] not in self.files:
+          return {"exit_code": 1, "output": ""}
+        self.files[words[3]] = self.files[words[2]]
+    return {"exit_code": 0, "output": ""}
+
+
+def test_keep_and_restore():
+  async def run():
+    r, m, s = "/app/output/r.json", "/app/output/m.docx", "/app/output/s.txt"
+    docx = engtools.markdown_to_docx("# Memo\n\nDone.")
+    session = FakeSession({r: b'{"ok": 1}', m: docx, s: b"scratch"})
+    agent = serve.Agent(session)
+    broken, _ = await agent.check_outputs([r, m, s])
+    assert not broken and set(agent.kept) == {r, m, s}
+    # one deliverable breaks, one disappears, and a scratch file is removed
+    session.files[r] = b'{"ok": '
+    del session.files[m], session.files[s]
+    broken, _ = await agent.check_outputs([r])
+    assert list(broken) == [r]
+    await agent.restore()
+    assert session.files[r] == b'{"ok": 1}' and session.files[m] == docx
+    assert s not in session.files, "a removed scratch file stays removed"
+    # a later good version replaces the copy, and restore leaves it alone
+    session.files[r] = b'{"ok": 2}'
+    await agent.check_outputs([r])
+    await agent.restore()
+    assert session.files[r] == b'{"ok": 2}'
+  asyncio.run(run())
+
+
+def test_file_arguments():
+  async def run():
+    agent = serve.Agent(FakeSession({"/app/a.txt": b"hi"}))
+    args = {"a": ["@file_base64:/app/a.txt"], "b": {"c": "@file_text:/app/a.txt"},
+            "d": "mail @file_text:/app/a.txt", "e": 3}
+    assert await agent.file_args(args) == {
+        "a": ["aGk="], "b": {"c": "hi"}, "d": "mail @file_text:/app/a.txt",
+        "e": 3}
+    try:
+      await agent.file_args("@file_text:/app/none.txt")
+    except taskbridge.TaskError:
+      pass
+    else:
+      raise AssertionError("a missing file must be an error")
+  asyncio.run(run())
+
+
+def test_coverage_and_token_cap():
+  agent = serve.Agent(FakeSession({}))
+  agent.inventory = [(9, "/app/files/a.pdf"), (9, "/app/files/b.pdf"),
+                     (9, "/app/files/c.docx"), (9, "/app/files/d.xlsx"),
+                     (9, "/app/run.py")]
+  agent.touched = json.dumps({"path": "/app/files/a.pdf"}) + json.dumps(
+      {"command": "for f in files/*.docx; do cat $f; done"})
+  missed = agent.coverage(["/app/files/d.xlsx"])
+  assert missed == "- /app/files/b.pdf", missed
+  assert not agent.over_budget()
+  agent.totals["input"] = serve.TASK_TOKEN_CAP
+  assert agent.over_budget()
+
+
+if __name__ == "__main__":
+  for name, fn in list(globals().items()):
+    if name.startswith("test_"):
+      fn()
+      print("ok", name)

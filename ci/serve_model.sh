@@ -1,0 +1,74 @@
+#!/usr/bin/env bash
+# Serves an open-weight model with llama.cpp on this machine, for dev runs with
+# no outside API: the kit's dataset terms and the competition FAQ allow a
+# self-hosted model, quantized builds included.
+#
+# Usage: MODEL_API_KEY=... ci/serve_model.sh <quant> <folder>
+# e.g.   MODEL_API_KEY=$(openssl rand -hex 24) ci/serve_model.sh UD-IQ2_XXS ~/model
+#
+# The model is Qwen4-35B-A3B (Apache-2.0): 35B weights of which about 3B are
+# used per token, plus an n-gram table (the last file) that is read from disk.
+# UD-IQ2_XXS needs about 12 GB of memory, UD-Q4_K_S about 23 GB. It listens on
+# port 8080 on all addresses, since the kit's containers reach it over Docker's
+# bridge, and refuses calls without the key.
+set -euo pipefail
+quant=$1 dir=$2
+: "${MODEL_API_KEY:?set MODEL_API_KEY to a random key}"
+[[ $quant =~ ^[A-Za-z0-9_-]+$ ]] || { echo "bad quant: $quant" >&2; exit 1; }
+
+LLAMA_TAG=b13689
+REPO=unsloth/Qwen4-35B-A3B-GGUF
+ALIAS=qwen4-35b-a3b
+CONTEXT=${CONTEXT:-65536}
+
+mkdir -p "$dir/bin"
+if ! command -v llama-server > /dev/null; then
+  case "$(uname -m)" in
+    x86_64)
+      arch=x64
+      sum=f84fd92b0566fde76df8951272fa713927506731fb66cfcd00d5c975467a668f ;;
+    *)
+      arch=arm64
+      sum=83b21c60a6274537bf00d644c6bf53e9bf61f9c2350d0ec33ec19614279aa01d ;;
+  esac
+  curl -fsSL --retry 5 -o "$dir/llama.tar.gz" \
+    "https://github.com/ggml-org/llama.cpp/releases/download/$LLAMA_TAG/llama-$LLAMA_TAG-bin-ubuntu-$arch.tar.gz"
+  echo "$sum  $dir/llama.tar.gz" | sha256sum --check --quiet
+  tar -xzf "$dir/llama.tar.gz" -C "$dir/bin" --strip-components=1
+  rm "$dir/llama.tar.gz"
+  export PATH="$dir/bin:$PATH" LD_LIBRARY_PATH="$dir/bin:${LD_LIBRARY_PATH:-}"
+fi
+llama-server --version 2>&1 | head -2
+
+for part in 1 2; do
+  name=Qwen4-35B-A3B-$quant-0000$part-of-00002.gguf
+  [ -s "$dir/$name" ] || curl -fsSL --retry 5 -C - -o "$dir/$name" \
+    "https://huggingface.co/$REPO/resolve/main/$quant/$name"
+done
+ls -l "$dir"/*.gguf
+
+# The smallest builds sometimes loop; their maker advises this min-p and penalty.
+penalty=()
+case $quant in UD-IQ1_*|UD-IQ2_XXS) penalty=(--min-p 0.01 --presence-penalty 1.5) ;; esac
+
+# One slot: the agent, its auditor and the judge call one after another. Saved
+# prompts (--cache-ram, in MiB) let the agent resume after an audit.
+LLAMA_API_KEY=$MODEL_API_KEY nohup llama-server \
+  --model "$dir/Qwen4-35B-A3B-$quant-00001-of-00002.gguf" --alias "$ALIAS" \
+  --host 0.0.0.0 --port 8080 --ctx-size "$CONTEXT" --parallel 1 \
+  --cache-ram "${CACHE_RAM:-768}" --load-mode mmap --lazy-mode on \
+  -ot per_layer_token_embd=CPU \
+  --temp 1.0 --top-p 0.95 --top-k 20 "${penalty[@]}" \
+  > "$dir/server.log" 2>&1 &
+pid=$!
+for _ in $(seq 180); do
+  if curl -fsS -o /dev/null http://127.0.0.1:8080/health 2> /dev/null; then
+    echo "serving $ALIAS ($quant) on port 8080"
+    exit 0
+  fi
+  kill -0 "$pid" 2> /dev/null || break
+  sleep 5
+done
+echo "the model server did not start:" >&2
+tail -40 "$dir/server.log" >&2
+exit 1

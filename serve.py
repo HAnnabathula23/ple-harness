@@ -37,9 +37,18 @@ ple-harness additions (each can be switched off for ablations):
   harness checks the paths the task names and asks it to verify and fix its
   work this many times before accepting the answer.
 - `REVIEWER` (default `0`): in the first verification round, a fresh model
-  call that sees only the task and the produced files lists defects.
+  conversation that sees the task and the produced files lists defects. With
+  `AUDIT_TURNS` (default `12`, `0` for a single call) it can also read and
+  search the project's documents, and nothing else.
+- `FILE_CHECKS` (default `1`): the harness opens the produced files itself and
+  reports the ones that are broken, stale or unfinished. It keeps a copy of
+  the deliverables that open, and puts one back if a later step breaks it.
+- `SWEEP` (default `1`): before the first model call, list the lines by which
+  one project document changes what another requires.
 - `TOKEN_BUDGET`, `MAX_TURNS` (default `0`, no limit): soft budgets after
   which the agent is asked to finalize, for score-vs-cost studies.
+- `TASK_TOKEN_CAP` (default `92000000`): the same, for the competition's limit
+  of 100M tokens a task.
 """
 
 from __future__ import annotations
@@ -52,10 +61,12 @@ import posixpath
 import re
 import shlex
 import sys
+import tempfile
 import time
 import types
 from typing import Any
 
+import checks
 import engtools
 import openai
 import taskbridge
@@ -81,6 +92,12 @@ VERIFY_ROUNDS = int(os.environ.get("VERIFY_ROUNDS", "1") or 0)
 REVIEWER = _flag("REVIEWER", False)
 TOKEN_BUDGET = int(os.environ.get("TOKEN_BUDGET", "0") or 0)
 MAX_TURNS = int(os.environ.get("MAX_TURNS", "0") or 0)
+# Stage 2 stops a task at 100M tokens, input and output combined. Whether
+# cached input counts is not documented, so it is counted here.
+TASK_TOKEN_CAP = int(os.environ.get("TASK_TOKEN_CAP", "92000000") or 0)
+AUDIT_TURNS = int(os.environ.get("AUDIT_TURNS", "12") or 0)
+FILE_CHECKS = _flag("FILE_CHECKS", True)
+SWEEP = DOC_TOOLS and PROBE and _flag("SWEEP", True)
 # turns allowed to finalize after a soft budget runs out
 WRAP_TURNS = 12
 # verification is skipped when less than this much time is left beyond the
@@ -94,6 +111,26 @@ IMAGE_TOKENS = 1600
 DELIVERABLE_CHECK_TURNS = (40, 80)
 # largest file the document tools fetch from the task container
 MAX_FETCH_BYTES = 80_000_000
+# documents search_documents covers, and its limits
+INDEX_EXT = {
+    ".pdf", ".docx", ".docm", ".xlsx", ".xlsm", ".pptx", ".eml", ".txt",
+    ".md", ".html", ".htm", ".csv",
+}
+INDEX_FILES = 250
+INDEX_FILE_BYTES = 30_000_000
+INDEX_SEC = 240
+# project files worth telling the agent it never opened
+PROJECT_EXT = INDEX_EXT | {
+    ".doc", ".xls", ".ppt", ".msg", ".dxf", ".dwg", ".ifc", ".json", ".xml",
+    ".png", ".jpg", ".jpeg", ".tif", ".tiff",
+}
+# produced files the harness checks, and the largest it opens
+CHECK_FILES = 40
+CHECK_FILE_BYTES = 30_000_000
+CHECK_SEC = 150
+KEEP_DIR = "/tmp/.harness_keep"
+# "@file_base64:/path" or "@file_text:/path" as an argument of a task tool
+FILE_ARG = re.compile(r"^@file_(base64|text):(/\S.*)$")
 # The model's highest reasoning level: max for Claude, GLM, GPT-6 and
 # DeepSeek-V4, high for the others (Gemini refuses max). REASONING_EFFORT
 # overrides it.
@@ -112,6 +149,10 @@ RESPONSES_ONLY = re.compile(
 # (marked()); other models cache on their own.
 CACHE_MARK = "claude" in MODEL.lower()
 COMPACT_AT_TOKENS = int(os.environ.get("COMPACT_AT_TOKENS", "150000"))
+# characters of produced files the reviewer gets, and of tool results it may
+# collect: about half of the context the agent itself may use
+REVIEW_CHARS = min(60_000, COMPACT_AT_TOKENS)
+AUDIT_CHARS = min(400_000, COMPACT_AT_TOKENS * 2)
 TOOL_RESULT_CHARS = 30_000
 # MCP tools are offered as functions up to this many characters of JSON in all
 DIRECT_MCP_CHARS = 40_000
@@ -224,15 +265,21 @@ use the governing one. Drawings carry information in callouts, notes, schedules 
 itself when its text layer is thin.
 3. Calculate. Do every calculation in code (python3), never in your head. Carry units explicitly and convert with \
 care (kip/kN, psf/kPa, ft/m, kcmil/mm2, degF/degC, gpm/L/s). Note the document, clause or table each input comes \
-from. Where the documents are silent, state the assumption and choose the conservative one.
+from. Use every load, factor, allowance and limit the governing documents give for that calculation, or say why one \
+does not apply: an input that is listed but never enters the arithmetic is a common mistake. Where the documents are \
+silent, state the assumption and choose the conservative one.
 4. Check hard constraints. Safety and feasibility limits (capacities, clearances, clashes, code minimums, ampacity, \
 voltage drop, drift, settlement, setbacks, required counts) are pass/fail: a design that breaks one is worth far \
-less than a plainer design that meets them all. Check each one with code. Only then, if the task has an objective \
-(cost, length, area, count), improve the design without breaking any constraint.
+less than a plainer design that meets them all. Write one script that checks every item against every limit, and run \
+it on the files you deliver, not on values in memory. Then, if the task asks for the cheapest, lightest, shortest or \
+smallest design, optimize for real: a design that merely complies is not the answer. Search the options with code \
+(enumerate the discrete choices, or use a solver), keep every limit in the search, and stop when nothing cheaper is \
+feasible or you can show how close you are to a lower bound.
 5. Deliver. Write each deliverable exactly where, under the name and in the format the task asks for. Write a \
 first complete version early, then improve it. Give definite answers and decisions (approve or reject, pass or fail, \
 the number, the option chosen) with the basis for each: reviewers grade conclusions, not hedges. Produce Office files \
-(docx, xlsx, pptx) and PDFs as real files of that format. If the task asks you to send an e-mail, update a tracker, \
+(docx, xlsx, pptx) and PDFs as real files of that format. Do not make up names, signatures, stamps or licence \
+numbers: leave a signature line blank unless the documents say who signs. If the task asks you to send an e-mail, update a tracker, \
 open a work package or file a record, do it with the task's own tools: a file describing it does not count.
 6. Keep the project clean. Put scratch scripts and intermediate files in /tmp/work, not in the project folders: \
 whatever you leave in the project and output folders is handed to the reviewer.
@@ -246,8 +293,9 @@ When the work is done, answer without calling a tool: a short report a reviewer 
 deliverable's path, the key results and decisions with their basis, and any assumptions or open items. That answer \
 is graded together with your files."""
 
-DOC_TOOLS_NOTE = """, read_document (PDF, Word, Excel, PowerPoint and e-mail files as text), write_office (real \
-.docx and .xlsx files from Markdown or rows) and notes (your checklist and findings, kept when old turns are \
+DOC_TOOLS_NOTE = """, read_document (PDF, Word, Excel, PowerPoint and e-mail files as text), search_documents (find \
+a word, tag, clause or value across all project documents), write_office (real .docx and .xlsx files from Markdown or \
+rows) and notes (your checklist and findings, kept when old turns are \
 removed){vision}"""
 
 VISION_NOTE = """, and view_pages, which shows PDF pages or images as pictures (crop to zoom into part of a \
@@ -267,12 +315,13 @@ The harness looked at the paths the task names (size in bytes, and whether the f
 
 Files created or changed in the project folders during this task:
 {changed}
-{review}
+{checks}{coverage}{review}
 1. Go through the task statement (repeated below) and your checklist. For each deliverable: is it at the exact path, \
 with the exact name and format? Open it (read_document for Office and PDF files) and confirm it is complete: no \
 placeholders or TODOs, no missing sections, every question answered with a definite value or decision and its basis.
 2. Recompute the key numbers a second way (an independent method, a hand check of one case, units and orders of \
-magnitude) and check every hard constraint with code.
+magnitude) and check every hard constraint with code. Go down the inputs the governing documents give and confirm \
+that each one entered the calculation.
 3. Remove scratch files you left in the project or output folders.
 4. Fix every problem you find. Then reply with your final report (no tool call).
 
@@ -281,8 +330,29 @@ Task statement:
 {instruction}
 </task>"""
 
+CHECKS_NOTE = """
+The harness opened the produced files itself and found:
+{problems}
+"""
+
+COVERAGE_NOTE = """
+Never opened by name during this task (open the ones that could change a requirement or a result; ignore the rest):
+{items}
+"""
+
+GATE_PROMPT = """The harness opened the deliverables and they are not usable yet:
+{problems}
+Fix this, open each file again to confirm, and then repeat your final report (no tool call)."""
+
+SWEEP_NOTE = """
+
+<possible_changes note="lines found by a word search of the project documents, before you started; some are irrelevant \
+and some changes are worded differently, so read them in context and search for more">
+{lines}
+</possible_changes>"""
+
 REVIEW_NOTE = """
-An independent checking engineer who saw only the task statement and the text of your files reported:
+An independent checking engineer who saw the task statement, the text of your files and {seen} reported:
 <review>
 {review}
 </review>
@@ -296,6 +366,22 @@ questions left unanswered or answered without a definite value or decision, numb
 errors, violated constraints, internal inconsistencies between files, placeholders. Be specific (file, section, \
 value). Do not praise and do not restate the task. If nothing is wrong, answer "No defects found." Stay under 400 \
 words."""
+
+AUDITOR_SYSTEM = """You are the independent checking engineer for a project deliverable. A colleague did the task \
+below. You see the task statement, the text of their files and their summary, and you can open and search the \
+project's documents (read only). Do not trust the summary. Work from the requirements to the files:
+1. List what the task and the governing documents require of each deliverable: contents, format, limits, the \
+objective. Search for changes (addenda, revisions, supersessions, e-mails) and use the governing value.
+2. Check the files against that list. Recompute the few numbers the conclusion rests on from the source values, and \
+check that every load, factor and allowance the documents give for them was used, not just listed.
+You have few turns, so ask for several documents or searches at once, and only what you need.
+
+Then answer without calling a tool. List concrete defects only, the most serious first: a broken hard limit, a \
+superseded or misread input, a missing deliverable, section or answer, a wrong name, format, unit or number, files \
+that contradict each other. For each give the file, what is wrong, the correct value, and the document and clause or \
+page that shows it. Say "unsure" where you could not confirm something. You cannot see work done inside the task's own \
+applications, so do not report it as missing. No praise. If nothing is wrong, answer "No defects found." Stay under \
+500 words."""
 
 DELIVERABLE_NUDGE = (
     "\n[harness: no file at the paths the task names has been written yet."
@@ -354,14 +440,18 @@ done
 [ -d /app/tools ] && echo && echo "(/app/tools holds the task applications' internals; use the task's own tools)"
 """
 
+MCP_FILES = """ Where one of them takes a file's \
+content as an argument, pass "@file_base64:/absolute/path" (or "@file_text:/absolute/path") as the whole value instead \
+of typing the content: the harness puts the file in."""
+
 MCP_DIRECT = """
 
-The task also offers its own tools (the functions named <server>__<tool>)."""
+The task also offers its own tools (the functions named <server>__<tool>).""" + MCP_FILES
 
 MCP_CATALOG = """
 
 The task also offers its own tools, listed below by server. Call mcp_find to see a tool's parameters, then mcp_call \
-to run it.
+to run it.""" + MCP_FILES + """
 {catalog}"""
 
 SUMMARY_PROMPT = """The conversation is getting long, so the earlier turns will be removed. Write notes that let you \
@@ -499,7 +589,7 @@ DOC_TOOL_DEFS = [
         "write_office",
         "Create a real Office file in the task container: a .docx from"
         " Markdown (# headings, paragraphs, - and 1. lists, | pipe | tables |,"
-        " **bold**, --- page break), or an .xlsx from rows (cells starting"
+        " **bold**, ``` code), or an .xlsx from rows (cells starting"
         " with '=' are formulas). Use it when the container lacks python-docx"
         " or openpyxl, or for a clean memo or schedule.",
         ["path", "content"],
@@ -527,6 +617,23 @@ DOC_TOOL_DEFS = [
         text={"type": "string"},
     ),
 ]
+SEARCH_TOOL = tool(
+    "search_documents",
+    "Search the text of all the project's documents at once (PDF, Word, Excel,"
+    " PowerPoint, e-mail, text) and get the matching lines with their file and"
+    " page or sheet. Use it to find every place that mentions a tag, a clause,"
+    " a material or a limit, and to look for revisions that change it. Scanned"
+    " pages and drawings without a text layer are not covered.",
+    ["query"],
+    query={
+        "type": "string",
+        "description": (
+            "Words or a regular expression, matched ignoring case within a"
+            " line, e.g. 'allowable bearing|bearing pressure'."
+        ),
+    },
+)
+DOC_TOOL_DEFS.append(SEARCH_TOOL)
 VIEW_TOOL = tool(
     "view_pages",
     "Look at PDF pages or an image file as pictures, to read drawings,"
@@ -1204,6 +1311,13 @@ class Agent:
     self.totals = {"input": 0, "cached": 0, "output": 0, "calls": 0}
     self.started = time.monotonic()
     self._doc_cache: dict[str, bytes] = {}
+    self.inventory: list[tuple[int, str]] = []  # (size, path) at the start
+    self.touched = ""  # the arguments of every tool call, for coverage
+    self.mcp_used: set[str] = set()
+    self.index: checks.DocIndex | None = None
+    self.not_indexed: list[str] = []
+    self.gated = False  # whether the file gate has been used
+    self.kept: dict[str, str] = {}  # deliverable: its last good copy
     self.vision_off = False  # set when the endpoint refuses images
     if DOC_TOOLS:
       self.tools += DOC_TOOL_DEFS + ([VIEW_TOOL] if VISION else [])
@@ -1232,6 +1346,7 @@ class Agent:
     """
     mcp = await self.connect_mcp()
     overview = await self.probe() if PROBE else ""
+    sweep = await self.sweep() if SWEEP else ""
     if self.epoch is None:
       await self.mark_start()
     left = self.session.time_left()
@@ -1247,12 +1362,17 @@ class Agent:
         {
             "role": "user",
             "content": self.session.instruction
-            + (OVERVIEW.format(overview=overview) if overview else ""),
+            + (OVERVIEW.format(overview=overview) if overview else "")
+            + (SWEEP_NOTE.format(lines=sweep) if sweep else ""),
         },
     ]
     try:
       return await self.loop()
     finally:
+      try:
+        await self.restore()
+      except Exception as exc:  # pylint: disable=broad-exception-caught
+        await self.session.log(f"restore failed: {exc}")
       await self.session.log(
           f"usage totals: {self.totals['calls']} calls, input"
           f" {self.totals['input']} (cached {self.totals['cached']}), output"
@@ -1314,6 +1434,14 @@ class Agent:
                 {"role": "user", "content": await self.verify_prompt(text)}
             )
             continue
+          problems = await self.gate()
+          if problems:
+            nudges, head = 0, ""
+            self.messages.append({
+                "role": "user",
+                "content": GATE_PROMPT.format(problems=problems),
+            })
+            continue
           return text or self.session.final_message
         nudges += 1  # only consecutive empty turns end the run
         self.messages.append({
@@ -1365,6 +1493,11 @@ class Agent:
       await self.session.log(f"probe failed: {exc}")
       return ""
     output = result.get("output") or ""
+    # without GNU find the listing has no sizes: 1 stands for "unknown"
+    self.inventory = [
+        (int(size or 1), path)
+        for size, path in re.findall(r"^(?:(\d+)\t)?(/.+)$", output, re.M)
+    ]
     m = re.search(r"^EPOCH=(\d+)$", output, re.M)
     if m:
       self.epoch = int(m.group(1))
@@ -1389,10 +1522,11 @@ class Agent:
     return left is None or left > self.finish_margin + VERIFY_MIN_SEC
 
   def over_budget(self) -> bool:
-    """Whether a soft budget (TOKEN_BUDGET or MAX_TURNS) has run out."""
+    """Whether a soft budget (tokens or turns) has run out."""
     used = self.totals["input"] + self.totals["output"]
     return bool(
         (TOKEN_BUDGET and used >= TOKEN_BUDGET)
+        or (TASK_TOKEN_CAP and used >= TASK_TOKEN_CAP)
         or (MAX_TURNS and self.turns >= MAX_TURNS)
     )
 
@@ -1447,13 +1581,27 @@ done | sort -u | head -n 300
     """
     self.verified += 1
     named, files = await self.inspect_outputs()
+    found = ""
+    if FILE_CHECKS:
+      broken, notes = await self.check_outputs(files)
+      if broken or notes:
+        found = CHECKS_NOTE.format(problems=self.listed(broken, notes))
+    missed = self.coverage(files)
     review = ""
     if REVIEWER and self.verified == 1:
       text = await self.review(files, summary)
       if text:
-        review = REVIEW_NOTE.format(review=text)
+        review = REVIEW_NOTE.format(
+            review=text,
+            seen=(
+                "the project's documents"
+                if AUDIT_TURNS and DOC_TOOLS
+                else "nothing else"
+            ),
+        )
     await self.session.log(
         f"verification round {self.verified}: {len(files)} changed files"
+        + (", file problems" if found else "")
         + (", with review" if review else "")
     )
     changed = "\n".join(files[:120]) or "(none)"
@@ -1464,6 +1612,8 @@ done | sort -u | head -n 300
         total=VERIFY_ROUNDS,
         paths=named,
         changed=changed,
+        checks=found,
+        coverage=COVERAGE_NOTE.format(items=missed) if missed else "",
         review=review,
         instruction=self.session.instruction,
     )
@@ -1478,7 +1628,7 @@ done | sort -u | head -n 300
     Returns:
       The reviewer's findings, or "" if the call failed.
     """
-    budget, parts = 60_000, []
+    budget, parts = REVIEW_CHARS, []
     for path in files[:12]:
       if budget <= 0 or path.startswith("/tmp/"):
         continue
@@ -1489,8 +1639,12 @@ done | sort -u | head -n 300
       text = text[: min(15_000, budget)]
       budget -= len(text)
       parts.append(f'<file path="{path}">\n{text}\n</file>')
+    audit = AUDIT_TURNS > 0 and DOC_TOOLS
     messages = [
-        {"role": "system", "content": REVIEWER_SYSTEM},
+        {
+            "role": "system",
+            "content": AUDITOR_SYSTEM if audit else REVIEWER_SYSTEM,
+        },
         {
             "role": "user",
             "content": (
@@ -1498,9 +1652,17 @@ done | sort -u | head -n 300
                 "\n\nFiles produced:\n"
                 + ("\n".join(parts) or "(none)")
                 + f"\n\nThe engineer's summary:\n{summary}"
+                + (
+                    "\n\nProject files:\n"
+                    + "\n".join(p for _, p in self.inventory[:300])
+                    if audit
+                    else ""
+                )
             ),
         },
     ]
+    if audit:
+      return await self.audit(messages)
     try:
       reply = await self.stream(messages, "none", self.finish_margin, tools=[])
     except (openai.OpenAIError, asyncio.TimeoutError) as exc:
@@ -1509,7 +1671,319 @@ done | sort -u | head -n 300
     await self.report(reply)
     return visible(reply.text)
 
+  async def audit(self, messages: list[dict[str, Any]]) -> str:
+    """Runs the reviewer as a short conversation with read-only tools.
+
+    Args:
+      messages: Its system prompt and first message.
+
+    Returns:
+      Its findings, or "" if it did not get to an answer.
+    """
+    tools = [
+        t
+        for t in self.tools
+        if t["function"]["name"]
+        in ("read_document", "search_documents", "read_file")
+    ]
+    names = {t["function"]["name"] for t in tools}
+    # leave the agent time to act on the findings
+    reserve = self.finish_margin + VERIFY_MIN_SEC / 2
+    seen, failures = 0, 0
+    turn = 0
+    while turn <= AUDIT_TURNS:
+      left = self.session.time_left()
+      if left is not None and left < reserve + 30:
+        break
+      last = turn == AUDIT_TURNS or seen > AUDIT_CHARS
+      if last:
+        messages.append({
+            "role": "user",
+            "content": "Answer now with your findings (no tool call).",
+        })
+      try:
+        reply = await self.stream(
+            messages, "none" if last else "auto", reserve, tools=tools
+        )
+      except (openai.OpenAIError, asyncio.TimeoutError) as exc:
+        await self.session.log(f"audit call failed: {str(exc)[:200]}")
+        if last:
+          messages.pop()
+        failures += 1
+        if failures > 3 or isinstance(exc, asyncio.TimeoutError):
+          break
+        await asyncio.sleep(
+            max(RETRY_WAITS[failures - 1], min(retry_after(exc), 120))
+        )
+        continue
+      await self.report(reply)
+      if last or not reply.calls:
+        await self.session.log(f"audit: {turn + 1} turn(s)")
+        return visible(reply.text)
+      messages.append(reply.message())
+      for call in reply.calls.values():
+        args = parse_arguments(call)
+        if not isinstance(args, dict):
+          result = args
+        elif call["name"] not in names:
+          result = f"error: there is no tool named {call['name']}"
+        else:
+          result = await self.run_tool(call["name"], args, audit=True)
+        result = clip(result, max(1000, AUDIT_CHARS - seen))
+        seen += len(result)
+        messages.append(
+            {"role": "tool", "tool_call_id": call["id"], "content": result}
+        )
+      turn += 1
+    return ""
+
+  # --- ple-harness: checks of the produced files --------------------------------
+
+  @staticmethod
+  def listed(broken: dict[str, list[str]], notes: dict[str, list[str]]) -> str:
+    """Formats check results, broken files first."""
+    lines = [f"- BROKEN {p}: {t}" for p, ts in broken.items() for t in ts]
+    lines += [f"- {p}: {t}" for p, ts in notes.items() for t in ts]
+    return "\n".join(lines[:60])
+
+  async def check_outputs(
+      self, files: list[str]
+  ) -> tuple[dict[str, list[str]], dict[str, list[str]]]:
+    """Opens the produced files and keeps a copy of those that are good.
+
+    Args:
+      files: Files changed during the task.
+
+    Returns:
+      (broken, notes): messages by path. A broken file cannot be used as a
+      file of its type; a note is a sign that something was left undone.
+    """
+    broken: dict[str, list[str]] = {}
+    notes: dict[str, list[str]] = {}
+    crcs: dict[str, int] = {}
+    archives: dict[str, bytes] = {}
+    good: list[str] = []
+    end = time.monotonic() + CHECK_SEC
+    for path in [f for f in files if not f.startswith("/tmp/")][:CHECK_FILES]:
+      if time.monotonic() > end:
+        break
+      try:
+        data = await self.fetch(path, cache=False)
+      except (taskbridge.TaskError, ValueError, RuntimeError):
+        continue  # too large, or gone since the listing
+      crcs[path] = checks.crc(data)
+      if len(data) > CHECK_FILE_BYTES:
+        continue
+      bad, more = await convert(checks.check_file, path, data)
+      if engtools.ext(path) == ".zip" and not bad:
+        archives[path] = data
+      elif engtools.ext(path) == ".ifc" and not bad:
+        more = more + await self.check_ifc(data)
+      if bad:
+        broken[path] = bad
+      else:
+        good.append(path)
+      if more:
+        notes[path] = more
+    for path, data in archives.items():
+      drift = checks.zip_drift(path, data, crcs)
+      if drift:
+        notes[path] = notes.get(path, []) + drift[:5]
+    await self.keep(good)
+    return broken, notes
+
+  async def check_ifc(self, data: bytes) -> list[str]:
+    """Looks for intersecting building services in an IFC model.
+
+    The geometry runs in its own process, which is stopped after two minutes.
+    """
+    with tempfile.NamedTemporaryFile(suffix=".ifc") as f:
+      f.write(data)
+      f.flush()
+      try:
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable, checks.__file__, "--ifc", f.name,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+        )
+      except OSError as exc:
+        await self.session.log(f"IFC check did not start: {exc}")
+        return []
+      try:
+        out, _ = await asyncio.wait_for(proc.communicate(), 120)
+      except asyncio.TimeoutError:
+        await self.session.log("IFC check stopped after 120 s")
+        return []
+      finally:
+        if proc.returncode is None:
+          proc.kill()
+          await proc.wait()
+    m = re.search(rb"^IFC_REPORT (.*)$", out, re.M)
+    if not m:
+      await self.session.log(f"IFC check failed (exit {proc.returncode})")
+      return []
+    report = json.loads(m.group(1))
+    if report.get("error"):
+      return [report["error"]]
+    if not report["clash_count"]:
+      return []
+    return [
+        f"{report['clash_count']} intersection(s) between building services"
+        " and other elements (check whether each is intended): "
+        + "; ".join(report["clashes"])
+    ]
+
+  async def keep(self, files: list[str]) -> None:
+    """Copies good deliverables aside, over their earlier copies.
+
+    A file that is now broken or gone keeps the copy made while it was good.
+    """
+    if not files:
+      return
+    slots = dict(self.kept)
+    for p in files:
+      slots.setdefault(p, f"{KEEP_DIR}/{len(slots):03d}")
+    script = f"mkdir -p {KEEP_DIR}" + "".join(
+        f" && cp -p {shlex.quote(p)} {slots[p]}" for p in files
+    )
+    try:
+      result = await self.session.exec(script, 60)
+    except taskbridge.TaskError as exc:
+      await self.session.log(f"could not keep copies: {exc}")
+      return
+    if result.get("exit_code") == 0:
+      self.kept = slots
+
+  async def gate(self) -> str:
+    """Checks the files once more when the agent gives its final answer.
+
+    Returns:
+      What makes a deliverable unusable, or "" to accept the answer. It sends
+      the agent back at most once.
+    """
+    if not FILE_CHECKS or self.gated or self.wrap_turns is not None:
+      return ""
+    left = self.session.time_left()
+    if left is not None and left < self.finish_margin + VERIFY_MIN_SEC / 2:
+      return ""
+    named, files = await self.inspect_outputs()
+    broken, _ = await self.check_outputs(files)
+    problems = self.listed(broken, {})
+    if not files and not self.mcp_used and self.epoch:
+      missing = [n[8:] for n in named.split("\n") if n.startswith("MISSING ")]
+      problems = "- no file was created or changed in the project folders" + (
+          "; missing: " + ", ".join(missing[:10]) if missing else ""
+      )
+    if problems:
+      self.gated = True
+      await self.session.log(f"file gate: {problems[:600]}")
+    return problems
+
+  async def restore(self) -> None:
+    """Puts back a kept deliverable that is now broken, or missing if named."""
+    if not self.kept:
+      return
+    left = self.session.time_left()
+    end = time.monotonic() + min(60, max(0, (left or 60) / 2))
+    for path, copy in self.kept.items():
+      if time.monotonic() > end:
+        return
+      try:
+        data = await self.fetch(path, cache=False)
+        bad, _ = await convert(checks.check_file, path, data)
+      except (taskbridge.TaskError, RuntimeError):
+        # the agent may have removed a scratch file on purpose
+        bad = ["is missing"] if path in self.named else []
+      except ValueError:
+        continue
+      if bad:
+        try:
+          await self.session.exec(
+              f"cp -p {copy} {shlex.quote(path)}", 30
+          )
+        except taskbridge.TaskError as exc:
+          await self.session.log(f"could not restore {path}: {exc}")
+          return
+        await self.session.log(f"restored {path}, which {bad[0][:200]}")
+
+  def coverage(self, changed: list[str]) -> str:
+    """Lists project files and task applications the agent never used."""
+    skip = set(changed)
+    items = []
+    for size, path in self.inventory:
+      kind = engtools.ext(path)
+      name = posixpath.basename(path)
+      if kind not in PROJECT_EXT or path in skip or not size:
+        continue
+      # a name, or a pattern such as *.pdf, in any tool call
+      if name in self.touched or f"*{kind}" in self.touched.lower():
+        continue
+      items.append(path)
+    lines = [f"- {p}" for p in items[:40]]
+    if len(items) > 40:
+      lines.append(f"- ... and {len(items) - 40} more files")
+    servers = {server.name for server, _ in self.mcp.values()}
+    if servers - self.mcp_used:
+      lines.append(
+          "- the task's own tools of: "
+          + ", ".join(sorted(servers - self.mcp_used))
+      )
+    return "\n".join(lines)
+
   # --- ple-harness: document tools ---------------------------------------------
+
+  async def build_index(self) -> checks.DocIndex:
+    """Reads the project's documents, as they were at the start, once."""
+    if self.index is not None:
+      return self.index
+    self.index = checks.DocIndex()
+    started = time.monotonic()
+    docs = [
+        (size, path)
+        for size, path in self.inventory
+        if engtools.ext(path) in INDEX_EXT
+    ]
+    # one at a time: pdfium must not run in two threads
+    for n, (size, path) in enumerate(docs):
+      if n >= INDEX_FILES or time.monotonic() - started > INDEX_SEC:
+        self.not_indexed += [p for _, p in docs[n:]]
+        break
+      if size > INDEX_FILE_BYTES:
+        self.not_indexed.append(path)
+        continue
+      try:
+        data = await self.fetch(path, cache=False)
+        text = await convert(
+            engtools.to_text, path, data, "all", None, 5000, False
+        )
+      except (taskbridge.TaskError, ValueError, RuntimeError):
+        self.not_indexed.append(path)
+        continue
+      self.index.add(path, text)
+    await self.session.log(
+        f"indexed {len(self.index.docs)} documents in"
+        f" {time.monotonic() - started:.0f} s; {len(self.not_indexed)} left out"
+    )
+    return self.index
+
+  async def search_documents(self, query: str) -> str:
+    index = await self.build_index()
+    if not index.docs:
+      return "error: there are no documents to search; use bash (grep)"
+    text = index.search(str(query)) or "no line matches"
+    if self.not_indexed:
+      text += (
+          f"\n[not searched ({len(self.not_indexed)}): "
+          + ", ".join(self.not_indexed[:15])
+          + "]"
+      )
+    return text
+
+  async def sweep(self) -> str:
+    """Lists lines by which one document changes what another requires."""
+    if not self.inventory:
+      return ""
+    index = await self.build_index()
+    return index.search(checks.CHANGE, limit=40, per_file=4, width=240)
 
   async def fetch(self, path: str, cache: bool = True) -> bytes:
     """Reads a file's bytes from the task container, in parts if large.
@@ -2267,18 +2741,40 @@ done | sort -u | head -n 300
         MODEL, usage.prompt_tokens or 0, usage.completion_tokens or 0, cached
     )
 
-  async def run_tool(self, name: str, args: dict[str, Any]) -> str:
+  async def file_args(self, value: Any) -> Any:
+    """Replaces "@file_base64:/path" and "@file_text:/path" by the content."""
+    if isinstance(value, dict):
+      return {k: await self.file_args(v) for k, v in value.items()}
+    if isinstance(value, list):
+      return [await self.file_args(v) for v in value]
+    m = FILE_ARG.match(value) if isinstance(value, str) else None
+    if not m:
+      return value
+    data = await self.fetch(m.group(2), cache=False)
+    if m.group(1) == "base64":
+      return base64.b64encode(data).decode()
+    return data.decode("utf-8")
+
+  async def run_tool(
+      self, name: str, args: dict[str, Any], audit: bool = False
+  ) -> str:
     """Dispatches a tool call by `name` and returns its clipped text output.
 
     Args:
       name: Tool function name (`bash`, `read_file`, `write_file`, `edit_file`,
         `mcp_find`, `mcp_call`, or a direct MCP tool name).
       args: Parsed tool arguments dictionary.
+      audit: Whether the reviewer makes the call, which does not count as the
+        agent having opened a file.
 
     Returns:
       The tool output or error string.
     """
-    await self.session.log(f"{name} {json.dumps(args)[:400]}")
+    await self.session.log(
+        f"{'audit: ' if audit else ''}{name} {json.dumps(args)[:400]}"
+    )
+    if not audit:
+      self.touched += json.dumps(args, ensure_ascii=False) + "\n"
     try:
       if name == "mcp_call":
         name, args = str(args.get("tool", "")), args.get("arguments") or {}
@@ -2287,7 +2783,8 @@ done | sort -u | head -n 300
           return f"error: no tool named {name!r}; use mcp_find"
       if name in self.mcp:
         server, t = self.mcp[name]
-        return clip(await server.call(t["name"], args))
+        self.mcp_used.add(server.name)
+        return clip(await server.call(t["name"], await self.file_args(args)))
       if name == "mcp_find":
         return self.find_mcp(str(args.get("query", "")))
       if name == "notes" and DOC_TOOLS:
@@ -2301,6 +2798,7 @@ done | sort -u | head -n 300
           **(
               {
                   "read_document": self.read_document,
+                  "search_documents": self.search_documents,
                   "write_office": self.write_office,
               }
               if DOC_TOOLS

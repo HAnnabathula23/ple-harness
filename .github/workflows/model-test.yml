@@ -1,0 +1,86 @@
+# Checks that a runner can serve the open model and that the harness works with
+# it, before any dev run. It runs the competition kit's own `kit check` (Docker
+# build, smoke, MCP and cancel tasks) and tests/mock_eval.py --live, a small
+# footing check written for this repository. No competition data, no secrets.
+name: model-test
+
+on:
+  workflow_dispatch:
+    inputs:
+      quant:
+        description: Build of Qwen4-35B-A3B to serve (see ci/serve_model.sh)
+        default: UD-IQ2_XXS
+
+permissions:
+  contents: read
+
+env:
+  PLE_REPO: https://github.com/google-research/ple
+  PLE_COMMIT: 40357c967e22240509792623c54ffd4a61e044d3
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Make room
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h / && free -g && lscpu | grep -E 'Model name|^CPU\(s\)|avx512f' | cut -c1-120
+      - name: Install the harness's packages and bubblewrap
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq bubblewrap
+          # Ubuntu 24.04 blocks unprivileged user namespaces by default
+          sudo sysctl -q -w kernel.apparmor_restrict_unprivileged_userns=0
+          pipx install uv
+          uv venv --python 3.12 ../venv
+          uv pip install --python ../venv/bin/python -r requirements.txt reportlab
+      - name: Unit and scripted tests
+        run: |
+          ../venv/bin/python tests/test_engtools.py
+          ../venv/bin/python tests/test_checks.py
+          ../venv/bin/python tests/mock_eval.py
+      - name: Serve the model
+        env:
+          QUANT: ${{ inputs.quant }}
+        run: |
+          key=$(openssl rand -hex 24)
+          echo "::add-mask::$key"
+          echo "MODEL_API_KEY=$key" >> "$GITHUB_ENV"
+          MODEL_API_KEY=$key ci/serve_model.sh "$QUANT" "$HOME/model"
+      - name: The kit's own check
+        run: |
+          git init -q ../ple
+          git -C ../ple fetch -q --depth 1 "$PLE_REPO" "$PLE_COMMIT"
+          git -C ../ple checkout -q FETCH_HEAD
+          # a copy, so the committed submission.yaml keeps the Stage 2 model
+          cp -a . ../entry-dev
+          python3 ci/dev_config.py ../entry-dev/submission.yaml \
+            --model qwen4-35b-a3b --env "COMPACT_AT_TOKENS=44000 MAX_OUTPUT_TOKENS=12000"
+          (umask 077; echo "MODEL_API_KEY=$MODEL_API_KEY" > ../local.env)
+          cd ../ple
+          uv run python -m kit validate "$GITHUB_WORKSPACE"
+          uv run python -m kit check ../entry-dev --env-file ../local.env \
+            --model-base-url http://localhost:8080/v1
+
+      - name: Live test
+        if: success() || failure()
+        env:
+          LIVE_BASE_URL: http://127.0.0.1:8080/v1
+          LIVE_MODEL: qwen4-35b-a3b
+          COMPACT_AT_TOKENS: "44000"
+          MAX_OUTPUT_TOKENS: "12000"
+          REASONING_EFFORT: default
+          AUDIT_TURNS: "4"
+          TIME_LIMIT_SEC: "4200"
+        run: |
+          ../venv/bin/python tests/mock_eval.py --live
+      - name: Speed and memory
+        if: always()
+        run: |
+          grep -E 'prompt eval time|       eval time' "$HOME/model/server.log" | tail -30
+          free -m

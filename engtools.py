@@ -427,19 +427,27 @@ def render(
 
 # --- writing Office files -----------------------------------------------------
 
-_INLINE = re.compile(r"(\*\*[^*]+\*\*|\*[^*]+\*|`[^`]+`)")
+# **bold**, *italic*, `code` and ``code``. The markers must hug the text and
+# stand apart from words, so that "3.0 * 3.0 * 0.6" and "2*b*d" keep their signs
+_INLINE = re.compile(
+    r"(``.+?``|`[^`]+`|(?<![\w*])\*\*(?=\S).+?(?<=\S)\*\*(?!\*)"
+    r"|(?<![\w*])\*(?=[^\s*])[^*]*(?<=[^\s*])\*(?![\w*]))"
+)
+MONO = "Consolas"
 
 
 def _runs(paragraph: Any, text: str) -> None:
   for piece in _INLINE.split(text):
     if not piece:
       continue
-    if piece.startswith("**") and piece.endswith("**") and len(piece) > 4:
+    if len(piece) > 4 and piece.startswith("``") and piece.endswith("``"):
+      paragraph.add_run(piece[2:-2].strip()).font.name = MONO
+    elif piece.startswith("**") and piece.endswith("**") and len(piece) > 4:
       paragraph.add_run(piece[2:-2]).bold = True
     elif piece.startswith("*") and piece.endswith("*") and len(piece) > 2:
       paragraph.add_run(piece[1:-1]).italic = True
     elif piece.startswith("`") and piece.endswith("`") and len(piece) > 2:
-      paragraph.add_run(piece[1:-1]).font.name = "Consolas"
+      paragraph.add_run(piece[1:-1]).font.name = MONO
     else:
       paragraph.add_run(piece)
 
@@ -447,8 +455,9 @@ def _runs(paragraph: Any, text: str) -> None:
 def markdown_to_docx(text: str) -> bytes:
   """Builds a .docx from simple Markdown.
 
-  Supports `#` headings, paragraphs, `-`/`*` and `1.` lists, pipe tables,
-  `---` page breaks, and **bold**, *italic* and `code` inline.
+  Supports `#` headings, paragraphs, `-`/`*` (two levels) and `1.` lists, pipe
+  tables, fenced code blocks, `\\pagebreak`, and **bold**, *italic* and `code`
+  inline. `---` only separates sections. Short lines keep their line breaks.
 
   Args:
     text: Markdown source.
@@ -458,6 +467,7 @@ def markdown_to_docx(text: str) -> bytes:
   """
   import docx  # pylint: disable=g-import-not-at-top
   from docx.enum.text import WD_BREAK  # pylint: disable=g-import-not-at-top
+  from docx.shared import Pt  # pylint: disable=g-import-not-at-top
 
   doc = docx.Document()
   lines = text.replace("\r\n", "\n").split("\n")
@@ -466,26 +476,48 @@ def markdown_to_docx(text: str) -> bytes:
 
   def flush():
     if para:
-      _runs(doc.add_paragraph(), " ".join(s.strip() for s in para))
+      # a short line ("Date: ...") was meant to end there; a long one is wrapped
+      joined = "".join(
+          s.strip() + ("\n" if len(s) < 60 or s.endswith("  ") else " ")
+          for s in para[:-1]
+      )
+      _runs(doc.add_paragraph(), joined + para[-1].strip())
       para.clear()
 
   while i < len(lines):
     line = lines[i]
     stripped = line.strip()
+    fence = re.match(r"^(`{3,}|~{3,})", stripped)
     if not stripped:
       flush()
+    elif fence:
+      flush()
+      code = []
+      i += 1
+      while i < len(lines) and not lines[i].strip().startswith(fence.group(1)):
+        code.append(lines[i].expandtabs(4))
+        i += 1
+      if code:
+        run = doc.add_paragraph().add_run("\n".join(code))
+        run.font.name, run.font.size = MONO, Pt(9)
     elif re.match(r"^#{1,6}\s", stripped):
       flush()
       level = len(stripped) - len(stripped.lstrip("#"))
       doc.add_heading(stripped[level:].strip(), level=min(level, 4))
-    elif stripped in ("---", "***", "\\pagebreak"):
+    elif stripped in ("---", "***", "___"):
+      flush()
+    elif stripped == "\\pagebreak":
       flush()
       doc.add_paragraph().add_run().add_break(WD_BREAK.PAGE)
     elif stripped.startswith("|"):
       flush()
       rows = []
       while i < len(lines) and lines[i].strip().startswith("|"):
-        cells = [c.strip() for c in lines[i].strip().strip("|").split("|")]
+        row = re.sub(r"^\||(?<!\\)\|$", "", lines[i].strip())
+        cells = [
+            re.sub(r"<br\s*/?>", "\n", c.replace("\\|", "|")).strip()
+            for c in re.split(r"(?<!\\)\|", row)
+        ]
         if not all(re.fullmatch(r":?-{2,}:?", c) for c in cells if c):
           rows.append(cells)
         i += 1
@@ -504,13 +536,16 @@ def markdown_to_docx(text: str) -> bytes:
       continue
     elif re.match(r"^[-*+]\s", stripped):
       flush()
-      _runs(doc.add_paragraph(style="List Bullet"), stripped[2:].strip())
+      nested = len(line) - len(line.lstrip()) >= 2
+      style = "List Bullet 2" if nested else "List Bullet"
+      _runs(doc.add_paragraph(style=style), stripped[2:].strip())
     elif re.match(r"^\d+[.)]\s", stripped):
       flush()
-      _runs(
-          doc.add_paragraph(style="List Number"),
-          re.sub(r"^\d+[.)]\s", "", stripped),
-      )
+      # the number as written: Word's own list style would count on from the
+      # previous list
+      item = doc.add_paragraph()
+      item.paragraph_format.left_indent = Pt(18)
+      _runs(item, stripped)
     else:
       para.append(line)
     i += 1

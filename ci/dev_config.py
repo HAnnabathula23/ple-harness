@@ -3,8 +3,12 @@
 Dev runs only: the committed submission.yaml keeps the google-cloud model that
 Stage 2 runs. Usage:
 
-  python ci/dev_config.py submission.yaml --model openai/gpt-oss-120b \
-      --base-url https://integrate.api.nvidia.com/v1 --env "REVIEWER=0 X=1"
+  python ci/dev_config.py submission.yaml --model qwen4-35b-a3b \
+      --env "REVIEWER=0 X=1"
+
+The default base URL is a placeholder: for a model on the same machine, pass
+its address to the kit with --model-base-url (see the kit's
+docs/local-models.md).
 """
 
 from __future__ import annotations
@@ -62,7 +66,7 @@ def main() -> None:
   ap = argparse.ArgumentParser()
   ap.add_argument("path")
   ap.add_argument("--model", required=True)
-  ap.add_argument("--base-url", required=True)
+  ap.add_argument("--base-url", default="https://llm.example.org/v1")
   ap.add_argument("--env", default="")
   a = ap.parse_args()
   if not re.fullmatch(r"[A-Za-z0-9_.:/-]+", a.model):

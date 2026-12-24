@@ -57,6 +57,48 @@ Prepared for **Block C**; see `calc.py`.
   assert "Allowable settlement" in text and "acceptable" in text
 
 
+def test_docx_keeps_calculations():
+  import docx
+  md = """Project: Building B
+Date: 2026-12-24
+
+Area = 3.0 * 3.0 = 9.0 m2 and M = 2*b*d, *see note*, **q * 1.5 governs**.
+
+```python
+A = 3.3 ** 2
+  q = P / A  # kPa
+```
+
+---
+
+1. First list
+2. Second item
+
+Then ``x = 1`` and:
+
+1. New list
+
+- top
+  - nested
+
+| Check | Result |
+|---|---|
+| a \\| b | ok<br>twice |
+"""
+  doc = docx.Document(io.BytesIO(engtools.markdown_to_docx(md)))
+  texts = [p.text for p in doc.paragraphs]
+  assert texts[0] == "Project: Building B\nDate: 2026-12-24", texts[0]
+  assert texts[1] == ("Area = 3.0 * 3.0 = 9.0 m2 and M = 2*b*d, see note,"
+                      " q * 1.5 governs."), texts[1]
+  assert texts[2] == "A = 3.3 ** 2\n  q = P / A  # kPa", texts[2]
+  assert texts[3:5] == ["1. First list", "2. Second item"], texts[3:5]
+  assert texts[5] == "Then x = 1 and:" and texts[6] == "1. New list"
+  assert not any("`" in t or t == "---" for t in texts)
+  assert "w:br w:type" not in doc.element.xml  # no page breaks
+  assert doc.paragraphs[8].style.name == "List Bullet 2"
+  assert [c.text for c in doc.tables[0].rows[1].cells] == ["a | b", "ok\ntwice"]
+
+
 def test_xlsx_roundtrip():
   spec = {"sheets": [{"name": "BOM", "rows": [["Item", "Qty", "Unit", "Total"],
                                                ["Receptacle", "12", 45.5, "=B2*C2"]]}]}
