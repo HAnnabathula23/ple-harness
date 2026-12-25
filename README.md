@@ -51,7 +51,7 @@ None of these switches has been measured on the dev set yet. The reasons for the
 | `engtools.py` | Document conversion, page rendering and Office writers (pypdfium2, python-docx, openpyxl, python-pptx, Pillow) |
 | `taskbridge.py` | The kit's serve-protocol implementation (unchanged) |
 | `tests/test_engtools.py`, `tests/test_checks.py` | Tests for the document tools and the file checks |
-| `ci/serve_model.sh` | Serves an open-weight model (Qwen4-35B-A3B, Apache-2.0) with llama.cpp on the same machine |
+| `ci/serve_model.sh` | Serves an open-weight model (Qwen4-35B-A3B or Gemma 4 26B, both Apache-2.0) with llama.cpp on the same machine |
 | `.github/workflows/model-test.yml` | Checks that a GitHub runner can serve that model and that the harness works with it, on a small made-up task |
 | `.github/workflows/dev-eval.yml`, `ci/` | Dev runs on GitHub Actions: one job per task, with the model served on the runner, results encrypted before upload (`ci/collect.sh` fetches them) |
 | `tests/selftest/` | A made-up task and a scripted model for `dev-eval`'s self-test (tasks = `selftest`), which checks the workflow, the kit's grading and the encrypted results in minutes. Not part of the dev set |

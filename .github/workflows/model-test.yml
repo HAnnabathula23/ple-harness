@@ -7,9 +7,14 @@ name: model-test
 on:
   workflow_dispatch:
     inputs:
+      model:
+        description: Open-weight model to serve (see ci/serve_model.sh)
+        type: choice
+        options: [qwen4-35b-a3b, gemma-4-26b-a4b]
+        default: qwen4-35b-a3b
       quant:
-        description: Build of Qwen4-35B-A3B to serve (see ci/serve_model.sh)
-        default: UD-IQ2_XXS
+        description: Build of that model (empty = the one that fits this runner)
+        default: ""
 
 permissions:
   contents: read
@@ -46,13 +51,16 @@ jobs:
           ../venv/bin/python tests/mock_eval.py
       - name: Serve the model
         env:
+          MODEL: ${{ inputs.model }}
           QUANT: ${{ inputs.quant }}
         run: |
           key=$(openssl rand -hex 24)
           echo "::add-mask::$key"
           echo "MODEL_API_KEY=$key" >> "$GITHUB_ENV"
-          MODEL_API_KEY=$key ci/serve_model.sh "$QUANT" "$HOME/model"
+          MODEL_API_KEY=$key ci/serve_model.sh "$MODEL" "$HOME/model" "$QUANT"
       - name: The kit's own check
+        env:
+          MODEL: ${{ inputs.model }}
         run: |
           git init -q ../ple
           git -C ../ple fetch -q --depth 1 "$PLE_REPO" "$PLE_COMMIT"
@@ -60,7 +68,7 @@ jobs:
           # a copy, so the committed submission.yaml keeps the Stage 2 model
           cp -a . ../entry-dev
           python3 ci/dev_config.py ../entry-dev/submission.yaml \
-            --model qwen4-35b-a3b --env "COMPACT_AT_TOKENS=44000 MAX_OUTPUT_TOKENS=12000"
+            --model "$MODEL" --env "COMPACT_AT_TOKENS=44000 MAX_OUTPUT_TOKENS=12000"
           (umask 077; echo "MODEL_API_KEY=$MODEL_API_KEY" > ../local.env)
           cd ../ple
           uv run python -m kit validate "$GITHUB_WORKSPACE"
@@ -71,7 +79,7 @@ jobs:
         if: success() || failure()
         env:
           LIVE_BASE_URL: http://127.0.0.1:8080/v1
-          LIVE_MODEL: qwen4-35b-a3b
+          LIVE_MODEL: ${{ inputs.model }}
           COMPACT_AT_TOKENS: "44000"
           MAX_OUTPUT_TOKENS: "12000"
           REASONING_EFFORT: default

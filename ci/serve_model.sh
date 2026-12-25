@@ -3,23 +3,49 @@
 # no outside API: the kit's dataset terms and the competition FAQ allow a
 # self-hosted model, quantized builds included.
 #
-# Usage: MODEL_API_KEY=... ci/serve_model.sh <quant> <folder>
-# e.g.   MODEL_API_KEY=$(openssl rand -hex 24) ci/serve_model.sh UD-IQ2_XXS ~/model
+# Usage: MODEL_API_KEY=... ci/serve_model.sh <model> <folder> [quant]
+# e.g.   MODEL_API_KEY=$(openssl rand -hex 24) ci/serve_model.sh qwen4-35b-a3b ~/model
 #
-# The model is Qwen4-35B-A3B (Apache-2.0): 35B weights of which about 3B are
-# used per token, plus an n-gram table (the last file) that is read from disk.
-# UD-IQ2_XXS needs about 12 GB of memory, UD-Q4_K_S about 23 GB. It listens on
+# Without a quant it takes the build that fits a 16 GB machine. It listens on
 # port 8080 on all addresses, since the kit's containers reach it over Docker's
 # bridge, and refuses calls without the key.
 set -euo pipefail
-quant=$1 dir=$2
+model=$1 dir=$2 quant=${3:-}
 : "${MODEL_API_KEY:?set MODEL_API_KEY to a random key}"
-[[ $quant =~ ^[A-Za-z0-9_-]+$ ]] || { echo "bad quant: $quant" >&2; exit 1; }
+[[ $quant =~ ^[A-Za-z0-9_-]*$ ]] || { echo "bad quant: $quant" >&2; exit 1; }
 
 LLAMA_TAG=b13689
-REPO=unsloth/Qwen4-35B-A3B-GGUF
-ALIAS=qwen4-35b-a3b
 CONTEXT=${CONTEXT:-65536}
+
+# Both models are Apache-2.0 mixtures of experts, which use about 3-4B of their
+# weights per token. rev pins the files, so later runs use the same weights.
+case $model in
+  qwen4-35b-a3b)
+    # The last file is an n-gram table that is read from disk. UD-IQ2_XXS needs
+    # about 12 GB of memory, UD-Q4_K_S about 23 GB.
+    repo=unsloth/Qwen4-35B-A3B-GGUF
+    rev=3260a77d6f04ad2a5b227b1915b6a1d148140fad
+    quant=${quant:-UD-IQ2_XXS}
+    files=("$quant/Qwen4-35B-A3B-$quant-00001-of-00002.gguf"
+           "$quant/Qwen4-35B-A3B-$quant-00002-of-00002.gguf")
+    options=(--lazy-mode on -ot per_layer_token_embd=CPU
+             --temp 1.0 --top-p 0.95 --top-k 20)
+    # The smallest builds sometimes loop; their maker advises this min-p and penalty.
+    case $quant in
+      UD-IQ1_*|UD-IQ2_XXS) options+=(--min-p 0.01 --presence-penalty 1.5) ;;
+    esac ;;
+  gemma-4-26b-a4b)
+    # The open weights of gemma-4-26b, one of the competition's models.
+    # UD-IQ3_XXS needs about 12 GB of memory. The 8-bit cache and the limit on
+    # checkpoints (0.1 GB or more each) leave room for the task's containers.
+    repo=unsloth/gemma-4-26B-A4B-it-GGUF
+    rev=c099eb48e663fd284577b04978a94ffccb261841
+    quant=${quant:-UD-IQ3_XXS}
+    files=("gemma-4-26B-A4B-it-$quant.gguf")
+    options=(--reasoning on --cache-type-k q8_0 --cache-type-v q8_0
+             --ctx-checkpoints 4 --temp 1.0 --top-p 0.95 --top-k 64) ;;
+  *) echo "unknown model: $model" >&2; exit 1 ;;
+esac
 
 mkdir -p "$dir/bin"
 if ! command -v llama-server > /dev/null; then
@@ -40,30 +66,24 @@ if ! command -v llama-server > /dev/null; then
 fi
 llama-server --version 2>&1 | head -2
 
-for part in 1 2; do
-  name=Qwen4-35B-A3B-$quant-0000$part-of-00002.gguf
+for file in "${files[@]}"; do
+  name=${file##*/}
   [ -s "$dir/$name" ] || curl -fsSL --retry 5 -C - -o "$dir/$name" \
-    "https://huggingface.co/$REPO/resolve/main/$quant/$name"
+    "https://huggingface.co/$repo/resolve/$rev/$file"
 done
 ls -l "$dir"/*.gguf
-
-# The smallest builds sometimes loop; their maker advises this min-p and penalty.
-penalty=()
-case $quant in UD-IQ1_*|UD-IQ2_XXS) penalty=(--min-p 0.01 --presence-penalty 1.5) ;; esac
 
 # One slot: the agent, its auditor and the judge call one after another. Saved
 # prompts (--cache-ram, in MiB) let the agent resume after an audit.
 LLAMA_API_KEY=$MODEL_API_KEY nohup llama-server \
-  --model "$dir/Qwen4-35B-A3B-$quant-00001-of-00002.gguf" --alias "$ALIAS" \
+  --model "$dir/${files[0]##*/}" --alias "$model" \
   --host 0.0.0.0 --port 8080 --ctx-size "$CONTEXT" --parallel 1 \
-  --cache-ram "${CACHE_RAM:-768}" --load-mode mmap --lazy-mode on \
-  -ot per_layer_token_embd=CPU \
-  --temp 1.0 --top-p 0.95 --top-k 20 "${penalty[@]}" \
+  --cache-ram "${CACHE_RAM:-768}" --load-mode mmap "${options[@]}" \
   > "$dir/server.log" 2>&1 &
 pid=$!
 for _ in $(seq 180); do
   if curl -fsS -o /dev/null http://127.0.0.1:8080/health 2> /dev/null; then
-    echo "serving $ALIAS ($quant) on port 8080"
+    echo "serving $model ($quant) on port 8080"
     exit 0
   fi
   kill -0 "$pid" 2> /dev/null || break

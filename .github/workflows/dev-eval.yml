@@ -29,9 +29,14 @@ on:
       env:
         description: Harness switches to override, e.g. REVIEWER=0 VERIFY_ROUNDS=0
         default: ""
+      model:
+        description: Open-weight model to serve (see ci/serve_model.sh)
+        type: choice
+        options: [qwen4-35b-a3b, gemma-4-26b-a4b]
+        default: qwen4-35b-a3b
       quant:
-        description: Build of Qwen4-35B-A3B to serve (see ci/serve_model.sh)
-        default: UD-IQ2_XXS
+        description: Build of that model (empty = the one that fits this runner)
+        default: ""
       parallel:
         description: Tasks at once
         default: "3"
@@ -134,6 +139,7 @@ jobs:
 
       - name: Serve the model
         env:
+          MODEL: ${{ inputs.model }}
           QUANT: ${{ inputs.quant }}
         run: |
           key=$(openssl rand -hex 24)
@@ -146,17 +152,18 @@ jobs:
             curl -fsS --retry 20 --retry-delay 1 --retry-connrefused -o /dev/null \
               http://127.0.0.1:8080/health
           else
-            entry/ci/serve_model.sh "$QUANT" "$HOME/model"
+            entry/ci/serve_model.sh "$MODEL" "$HOME/model" "$QUANT"
           fi
 
       - name: Point the entry at the dev model
         env:
+          MODEL: ${{ inputs.model }}
           OVERRIDES: ${{ inputs.env }}
         # 4 hours for the harness leaves time for image builds and grading
         # within GitHub's 6-hour job limit; the context fits the served model
         run: |
           python3 entry/ci/dev_config.py entry/submission.yaml \
-            --model qwen4-35b-a3b --env "TIME_LIMIT_SEC=14400 \
+            --model "$MODEL" --env "TIME_LIMIT_SEC=14400 \
             COMPACT_AT_TOKENS=44000 MAX_OUTPUT_TOKENS=12000 AUDIT_TURNS=6 $OVERRIDES"
           grep -E '^(model_|  [A-Z_]+:)' entry/submission.yaml
 
