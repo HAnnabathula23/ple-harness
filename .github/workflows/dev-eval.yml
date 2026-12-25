@@ -54,6 +54,23 @@ jobs:
           git init -q ple
           git -C ple fetch -q --depth 1 "$PLE_REPO" "$PLE_COMMIT"
           git -C ple checkout -q FETCH_HEAD
+      # before any task job downloads 23 GB of model: a token of an account
+      # without access, or a fine-grained token without the permission to read
+      # gated repositories, is refused here
+      - name: Check that HF_TOKEN can read the dataset
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          repo=$(sed -n 's/^tasks_repo: *//p' ple/eval/dev_set.yaml)
+          id=$(sed -n 's/^- id: *//p' ple/eval/dev_set.yaml | head -1)
+          code=$(printf 'header = "Authorization: Bearer %s"\n' "$HF_TOKEN" \
+            | curl -sSL --retry 3 -K - -o /dev/null -w '%{http_code}' \
+              "https://huggingface.co/datasets/$repo/resolve/main/tasks/$id/task.toml")
+          echo "Hugging Face answered $code"
+          if [ "$code" != 200 ]; then
+            echo "::error::HF_TOKEN cannot read $repo (HTTP $code)"
+            exit 1
+          fi
       - id: select
         env:
           SPEC: ${{ inputs.tasks }}
@@ -130,8 +147,10 @@ jobs:
           TASK: ${{ matrix.task }}
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
         run: |
-          umask 077
-          printf 'MODEL_API_KEY=%s\nHF_TOKEN=%s\n' "$MODEL_API_KEY" "$HF_TOKEN" > local.env
+          # only the key file is private: eval/run.py copies the task files, and
+          # a grader that runs as another user could not read private copies
+          (umask 077; printf 'MODEL_API_KEY=%s\nHF_TOKEN=%s\n' \
+            "$MODEL_API_KEY" "$HF_TOKEN" > local.env)
           unset HF_TOKEN
           cd ple
           set +e
@@ -147,6 +166,7 @@ jobs:
         if: always()
         run: |
           python3 entry/ci/summary.py run/results.json | tee -a "$GITHUB_STEP_SUMMARY"
+          [ -s run/results.json ] || { echo "::error::no results: see console.log in the encrypted bundle"; exit 1; }
 
       - name: Encrypt the run folder
         if: always()
