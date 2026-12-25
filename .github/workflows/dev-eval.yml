@@ -11,6 +11,10 @@
 #
 # Repository secrets: HF_TOKEN (read access to the dataset) and
 # RESULTS_PASSPHRASE (20+ random characters, kept by you).
+#
+# With tasks = selftest it sends a made-up task and a scripted model
+# (tests/selftest) through the same steps in a few minutes, to test the workflow
+# itself. That needs no HF_TOKEN, and its score says nothing about the harness.
 name: dev-eval
 
 on:
@@ -20,7 +24,7 @@ on:
         description: Run label, e.g. R1-full
         required: true
       tasks:
-        description: all, checks, checks-judge, rubric, or comma-separated task ids
+        description: all, checks, checks-judge, rubric, selftest, or comma-separated task ids
         required: true
       env:
         description: Harness switches to override, e.g. REVIEWER=0 VERIFY_ROUNDS=0
@@ -38,6 +42,7 @@ permissions:
 env:
   PLE_REPO: https://github.com/google-research/ple
   PLE_COMMIT: 40357c967e22240509792623c54ffd4a61e044d3
+  SPEC: ${{ inputs.tasks }}
 
 jobs:
   plan:
@@ -54,10 +59,14 @@ jobs:
           git init -q ple
           git -C ple fetch -q --depth 1 "$PLE_REPO" "$PLE_COMMIT"
           git -C ple checkout -q FETCH_HEAD
+          if [ "$SPEC" = selftest ]; then
+            cat entry/tests/selftest/dev_set_entry.yaml >> ple/eval/dev_set.yaml
+          fi
       # before any task job downloads 23 GB of model: a token of an account
       # without access, or a fine-grained token without the permission to read
       # gated repositories, is refused here
       - name: Check that HF_TOKEN can read the dataset
+        if: inputs.tasks != 'selftest'
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
         run: |
@@ -72,8 +81,6 @@ jobs:
             exit 1
           fi
       - id: select
-        env:
-          SPEC: ${{ inputs.tasks }}
         run: echo "tasks=$(python3 entry/ci/select_tasks.py ple/eval/dev_set.yaml "$SPEC")" >> "$GITHUB_OUTPUT"
 
   run:
@@ -115,6 +122,9 @@ jobs:
           git init -q ple
           git -C ple fetch -q --depth 1 "$PLE_REPO" "$PLE_COMMIT"
           git -C ple checkout -q FETCH_HEAD
+          if [ "$SPEC" = selftest ]; then
+            cat entry/tests/selftest/dev_set_entry.yaml >> ple/eval/dev_set.yaml
+          fi
 
       - name: Install uv and Harbor
         run: |
@@ -129,7 +139,15 @@ jobs:
           key=$(openssl rand -hex 24)
           echo "::add-mask::$key"
           echo "MODEL_API_KEY=$key" >> "$GITHUB_ENV"
-          MODEL_API_KEY=$key entry/ci/serve_model.sh "$QUANT" "$HOME/model"
+          export MODEL_API_KEY=$key
+          if [ "$SPEC" = selftest ]; then
+            mkdir -p "$HOME/model"
+            nohup python3 entry/tests/selftest/model.py 8080 > "$HOME/model/server.log" 2>&1 &
+            curl -fsS --retry 20 --retry-delay 1 --retry-connrefused -o /dev/null \
+              http://127.0.0.1:8080/health
+          else
+            entry/ci/serve_model.sh "$QUANT" "$HOME/model"
+          fi
 
       - name: Point the entry at the dev model
         env:
@@ -152,11 +170,14 @@ jobs:
           (umask 077; printf 'MODEL_API_KEY=%s\nHF_TOKEN=%s\n' \
             "$MODEL_API_KEY" "$HF_TOKEN" > local.env)
           unset HF_TOKEN
+          args=(--tasks "$TASK" --out ../run --attempts 2)
+          if [ "$SPEC" = selftest ]; then
+            args+=(--tasks-dir ../entry/tests/selftest/tasks)
+          fi
           cd ple
           set +e
           uv run python eval/run.py ../entry --env-file ../local.env \
-            --model-base-url http://localhost:8080/v1 \
-            --tasks "$TASK" --out ../run --attempts 2 > ../run.log 2>&1
+            --model-base-url http://localhost:8080/v1 "${args[@]}" > ../run.log 2>&1
           echo "eval/run.py exited with $?"
           # timings only: the server log holds no task text
           grep -E 'prompt eval time|       eval time' "$HOME/model/server.log" | tail -5
@@ -166,7 +187,12 @@ jobs:
         if: always()
         run: |
           python3 entry/ci/summary.py run/results.json | tee -a "$GITHUB_STEP_SUMMARY"
+          if [ "$SPEC" = selftest ]; then cat run.log; fi  # made up: safe to show
           [ -s run/results.json ] || { echo "::error::no results: see console.log in the encrypted bundle"; exit 1; }
+          if [ "$SPEC" = selftest ]; then
+            jq -e '[.tasks[].score] == [1]' run/results.json > /dev/null \
+              || { echo "::error::the self-test task did not score 1"; exit 1; }
+          fi
 
       - name: Encrypt the run folder
         if: always()

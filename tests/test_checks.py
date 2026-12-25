@@ -20,7 +20,7 @@ import openpyxl  # noqa: E402
 
 import checks  # noqa: E402
 import engtools  # noqa: E402
-import serve  # noqa: E402
+import harness  # noqa: E402
 import taskbridge  # noqa: E402
 from test_engtools import make_pdf  # noqa: E402
 
@@ -206,7 +206,7 @@ def test_keep_and_restore():
     r, m, s = "/app/output/r.json", "/app/output/m.docx", "/app/output/s.txt"
     docx = engtools.markdown_to_docx("# Memo\n\nDone.")
     session = FakeSession({r: b'{"ok": 1}', m: docx, s: b"scratch"})
-    agent = serve.Agent(session)
+    agent = harness.Agent(session)
     broken, _ = await agent.check_outputs([r, m, s])
     assert not broken and set(agent.kept) == {r, m, s}
     # one deliverable breaks, one disappears, and a scratch file is removed
@@ -227,7 +227,7 @@ def test_keep_and_restore():
 
 def test_file_arguments():
   async def run():
-    agent = serve.Agent(FakeSession({"/app/a.txt": b"hi"}))
+    agent = harness.Agent(FakeSession({"/app/a.txt": b"hi"}))
     args = {"a": ["@file_base64:/app/a.txt"], "b": {"c": "@file_text:/app/a.txt"},
             "d": "mail @file_text:/app/a.txt", "e": 3}
     assert await agent.file_args(args) == {
@@ -243,7 +243,7 @@ def test_file_arguments():
 
 
 def test_coverage_and_token_cap():
-  agent = serve.Agent(FakeSession({}))
+  agent = harness.Agent(FakeSession({}))
   agent.inventory = [(9, "/app/files/a.pdf"), (9, "/app/files/b.pdf"),
                      (9, "/app/files/c.docx"), (9, "/app/files/d.xlsx"),
                      (9, "/app/run.py")]
@@ -252,7 +252,7 @@ def test_coverage_and_token_cap():
   missed = agent.coverage(["/app/files/d.xlsx"])
   assert missed == "- /app/files/b.pdf", missed
   assert not agent.over_budget()
-  agent.totals["input"] = serve.TASK_TOKEN_CAP
+  agent.totals["input"] = harness.TASK_TOKEN_CAP
   assert agent.over_budget()
 
 

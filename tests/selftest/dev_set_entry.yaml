@@ -1,0 +1,7 @@
+- id: selftest
+  title: Made-up task for the dev-eval workflow's self-test (not part of the dev set)
+  domain: Test
+  grading: checks
+  time_limit_min: 360
+  deliverables: [/app/output/answer.json]
+  final_message: false

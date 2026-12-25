@@ -45,7 +45,8 @@ None of these switches has been measured on the dev set yet. The reasons for the
 
 | File | Purpose |
 |---|---|
-| `serve.py` | Agent loop, tools, probe, verification, budgets |
+| `serve.py` | Starts the harness: the kit's serve protocol, one agent per task |
+| `harness.py` | Agent loop, tools, probe, verification, budgets |
 | `checks.py` | File checks, document index and the IFC clash check (ifcopenshell) |
 | `engtools.py` | Document conversion, page rendering and Office writers (pypdfium2, python-docx, openpyxl, python-pptx, Pillow) |
 | `taskbridge.py` | The kit's serve-protocol implementation (unchanged) |
@@ -53,6 +54,7 @@ None of these switches has been measured on the dev set yet. The reasons for the
 | `ci/serve_model.sh` | Serves an open-weight model (Qwen4-35B-A3B, Apache-2.0) with llama.cpp on the same machine |
 | `.github/workflows/model-test.yml` | Checks that a GitHub runner can serve that model and that the harness works with it, on a small made-up task |
 | `.github/workflows/dev-eval.yml`, `ci/` | Dev runs on GitHub Actions: one job per task, with the model served on the runner, results encrypted before upload (`ci/collect.sh` fetches them) |
+| `tests/selftest/` | A made-up task and a scripted model for `dev-eval`'s self-test (tasks = `selftest`), which checks the workflow, the kit's grading and the encrypted results in minutes. Not part of the dev set |
 | `tests/mock_eval.py` | End-to-end test without Docker: a mock evaluator and a scripted model server run one task through probe, tools, images, verification, the reviewer and a rate-limit retry. With `--live` it uses a real model on a small synthetic footing check |
 
 Run the tests with the packages from `requirements.txt` plus `reportlab`:
@@ -85,4 +87,4 @@ For an ablation, copy the entry and change one switch in `submission.yaml`. Use 
 
 ## License
 
-Apache 2.0 (see `LICENSE`). `serve.py` and `taskbridge.py` derive from Google's Apache-2.0 sample harness.
+Apache 2.0 (see `LICENSE`). `harness.py`, `serve.py` and `taskbridge.py` derive from Google's Apache-2.0 sample harness.
