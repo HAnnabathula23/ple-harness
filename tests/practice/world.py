@@ -67,8 +67,11 @@ class World:
 
     def send(tool, to, subject, body, cc=None, bcc=None):
       as_list = lambda v: [v] if isinstance(v, str) else list(v or [])  # noqa: E731
-      return change(tool, id=len(s["changes"]) + 500, to=as_list(to), cc=as_list(cc),
-                    bcc=as_list(bcc), subject=subject, body=body)
+      what = {"to": as_list(to), "cc": as_list(cc), "bcc": as_list(bcc),
+              "subject": subject, "body": body}
+      number = max((m["id"] for m in s["mails"]), default=0) + 1
+      s["mails"].append({"id": number, "from": me["email"], "folder": "Sent", **what})
+      return change(tool, id=number, **what)
 
     def reply(email_id, body, reply_all=False, cc=None):
       mail = find(s["mails"], email_id)

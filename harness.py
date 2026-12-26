@@ -47,6 +47,11 @@ ple-harness additions (each can be switched off for ablations):
   scratch folder. With `AUDIT_BLIND` (default `0`) it is shown the files only
   after it has worked out the values and results for itself. With `AUDITORS=2`
   one of each kind checks at the same time.
+- `ENGINEERS` (default `1`): with `2`, a second engineer does the whole task
+  too, alone, in a copy of the project folders. The auditor then gets both sets
+  of files and settles each difference from the documents. It starts when the
+  first engineer says it is done, or after `SECOND_AT` (default `0.3`) of the
+  time.
 - `FILE_CHECKS` (default `1`): the harness opens the produced files itself and
   reports the ones that are broken, stale or unfinished. It keeps a copy of
   the deliverables that open, and puts one back if a later step breaks it.
@@ -73,6 +78,7 @@ import base64
 import difflib
 import io
 import json
+import math
 import mimetypes
 import os
 import posixpath
@@ -126,6 +132,19 @@ AUDIT_BASH = _flag("AUDIT_BASH", True)
 AUDIT_BLIND = _flag("AUDIT_BLIND", False)
 # with 2, a second one checks at the same time as the first, and only it is blind
 AUDITORS = int(os.environ.get("AUDITORS", "1") or 1)
+# With 2, a second engineer does the task too, in a copy of the project folders
+# as they were at the start, and the auditor compares the two. It starts when
+# the first one is done, or after SECOND_AT of the time if that comes first, and
+# has to end by SECOND_END of it, so that time is left to compare and repair. It
+# gets twice the time that the first one took, but at least SECOND_SEC.
+ENGINEERS = int(os.environ.get("ENGINEERS", "1") or 1)
+SECOND_AT = float(os.environ.get("SECOND_AT", "0.3") or 0)
+SECOND_END = 0.72
+SECOND_SEC = 1800
+SECOND_GRACE = 60  # seconds it may take beyond its deadline
+SECOND_DIR = "/tmp/second"
+SECOND_BYTES = 2_000_000_000  # a larger project is not copied
+SECOND_LIST = 40  # of its files, how many the agent is told of
 AUDIT_DIR = "/tmp/audit"
 AUDIT_KEEP = "/tmp/.harness_audit"
 AUDIT_KEEP_BYTES = 500_000_000  # with more than that it gets no shell
@@ -386,7 +405,8 @@ first complete version early, then improve it. Give definite answers and decisio
 the number, the option chosen) with the basis for each: reviewers grade conclusions, not hedges. Produce Office files \
 (docx, xlsx, pptx) and PDFs as real files of that format. Do not make up names, signatures, stamps or licence \
 numbers: leave a signature line blank unless the documents say who signs. If the task asks you to send an e-mail, update a tracker, \
-open a work package or file a record, do it with the task's own tools: a file describing it does not count.
+open a work package or file a record, do it with the task's own tools: a file describing it does not count. An action \
+that reported success is done, even if no list shows it: do not send or create anything twice.
 6. Keep the project clean. Put scratch scripts and intermediate files in /tmp/work, not in the project folders: \
 whatever you leave in the project and output folders is handed to the reviewer.
 7. Verify before you finish: reopen every deliverable, check it against your checklist, recompute the key numbers \
@@ -490,7 +510,7 @@ An independent checking engineer who saw the task statement, the text of your fi
 {review}
 </review>
 Weigh each point against the documents; fix the ones that are right.
-"""
+{second}"""
 
 # what the reviewer's first message says when it looks at the corrections
 BACKCHECK_NOTE = """
@@ -564,6 +584,41 @@ DOUBT = re.compile(
     re.I,
 )
 LISTED = re.compile(r"^\W*\d+[.)]\W", re.M)
+
+# the end of the auditor's first message when a second engineer did the task too
+SECOND_NOTE = """
+
+A second engineer did the same task alone, in a copy of the project, without seeing any of the above. Their files:
+{files}
+
+Their summary:
+{summary}
+
+Check the first engineer's files as your instructions say, and use the second set to find what is wrong in them. Go \
+through the two item by item: every value, decision, finding and file that the task asks for. Where they differ, settle \
+it from the project's documents or with a calculation of your own: either can be right, or neither. Agreement proves \
+nothing, since both can have missed the same thing. Report as a defect of the first engineer's files each point that the \
+second has right and the first has wrong, and each thing that the task or the documents ask for and only the second has. \
+Leave out differences of wording, and of judgement where the documents allow both. Only the first engineer's files get \
+delivered. With two sets to compare you may use up to 900 words."""
+
+# what the agent is told of them, after the auditor's findings
+SECOND_FILES = """
+The checking engineer compared your files with those of a second engineer, who did the same task alone in a copy of the \
+project. Their files are not delivered, but you may open them where a point above refers to one:
+{files}
+Check what you take over from them as if it were your own.
+"""
+
+# the end of the second engineer's own system prompt
+SECOND_PLACE = """
+
+You work in a copy of the project folders: what the project's documents call {roots} is under {home} here. Read and \
+write only there."""
+
+SECOND_APPS = """ You cannot change anything in the task's own applications. Where the task asks for an action there \
+(send, reply, log, open, close, file, update), write in your final report exactly what you would do, with the full \
+text."""
 
 # what the auditor's prompt says of applications that hold something
 AUDIT_APPS = """ mcp_call lets you look into the task's own applications, with these tools only: {names}. Their \
@@ -744,6 +799,21 @@ done
 [ -d /app/tools ] && echo && echo "(/app/tools holds the task applications' internals; use the task's own tools)"
 """
 )
+# copies the folders that may hold the project, and prints them. What cannot be
+# copied would be missing without a word, so that ends it.
+SECOND_SCRIPT = FILES_SCRIPT + r"""
+copy() {
+  find "$1" -xdev \( -name .git -o -name node_modules -o -name __pycache__ -o -name .apps_data \
+    -o -path /app/tools \) -prune -o -type d -exec sh -c 'for p; do mkdir -p "$0$p" || exit 1; done' "$to" {} + &&
+  find "$1" -xdev \( -name .git -o -name node_modules -o -name __pycache__ -o -name .apps_data \
+    -o -path /app/tools \) -prune -o \( -type f -o -type l \) \
+    -exec sh -c 'for p; do cp -pP "$p" "$0$p" || exit 1; done' "$to" {} +
+}
+rm -rf "$to"; mkdir -p "$to/work" || exit 1
+roots | while IFS= read -r root; do
+  [ "$root" = / ] || { copy "$root" 2>&1 && echo "$root"; } || exit 1
+done
+"""
 # the whole list, when the probe had to cut one: an answer holds 100 KB
 ALL_FILES = "/tmp/.harness_files"
 ALL_FILES_SCRIPT = f"""{FILES_SCRIPT}
@@ -1067,6 +1137,16 @@ def named_files(instruction: str) -> list[str]:
 def named_outputs(instruction: str) -> list[str]:
   """Returns the relative paths of output files that a task statement names."""
   return list(dict.fromkeys(OUTPUT_RE.findall(instruction)))[:20]
+
+
+def moved(text: str, roots: list[str]) -> str:
+  """Rewrites the paths in `text` that lie under `roots` to those of the copy."""
+  if not roots:
+    return text
+  names = "|".join(re.escape(r) for r in sorted(roots, key=len, reverse=True))
+  return re.sub(
+      rf"(?<![\w./-])(?!/app/tools\b)(?=(?:{names})(?![\w-]))", SECOND_DIR, text
+  )
 
 
 READER = reader.Reader()
@@ -1790,6 +1870,43 @@ class StreamCut(openai.OpenAIError):  # pylint: disable=g-bad-exception-name
   """
 
 
+class Desk:
+  """The task's session as the second engineer sees it.
+
+  It has a working folder, a deadline and a final message of its own; the rest
+  is the session's.
+  """
+
+  def __init__(
+      self,
+      session: taskbridge.Session,
+      instruction: str,
+      workdir: str,
+      deadline: float | None,
+  ):
+    self.session = session
+    self.instruction = instruction
+    self.workdir = posixpath.normpath(workdir)
+    self.deadline = deadline
+    self.final_message = ""
+
+  def __getattr__(self, name: str) -> Any:
+    return getattr(self.session, name)
+
+  def time_left(self) -> float | None:
+    if self.deadline is None:
+      return self.session.time_left()
+    return self.deadline - time.monotonic()
+
+  async def exec(self, command: str, timeout_sec: int = 120) -> dict[str, Any]:
+    return await self.session.exec(
+        f"cd {shlex.quote(self.workdir)} || exit 1\n{command}", timeout_sec
+    )
+
+  async def log(self, text: str) -> None:
+    await self.session.log(f"second: {text}")
+
+
 class Agent:
   """Manages the conversation, tool execution, and context compaction loop."""
 
@@ -1837,7 +1954,7 @@ class Agent:
     self.drafted = not DRAFT_AT  # whether the draft stage has had its chance
     self.draft_turn: int | None = None  # the turn it began, until a file exists
     self.step_times: list[float] = []  # seconds each of the last turns took
-    self.last_step = time.monotonic()
+    self.last_step = self.began = time.monotonic()
     self.hinted: set[str] = set()  # CAD file types read_document was used for
     self.last_call = False  # whether the agent has been told to finish
     # whether session.final_message holds a finished answer
@@ -1867,6 +1984,20 @@ class Agent:
     self.recap = ""  # the notes that last replaced older turns
     self.restarts = 0
     self.vision_off = False  # set when the endpoint refuses images
+    # soft limit on input and output tokens together; 0 for none
+    self.token_cap = min(filter(None, (TOKEN_BUDGET, TASK_TOKEN_CAP)), default=0)
+    self.rounds: int | None = None  # of verification; default VERIFY_ROUNDS
+    # where its files are: for the second engineer, `home` holds copies of the
+    # folders in `roots`. The first one has only the names of the copied ones.
+    self.home, self.roots = "", []
+    self.marker, self.scratch = "/tmp/.harness_t0", "/tmp/work"
+    self.opening = ""  # the first message: the task and what the harness found
+    self.second: Agent | None = None
+    self.second_task: asyncio.Task[None] | None = None
+    # whether that has been decided. Only an auditor can compare the two
+    self.hired = ENGINEERS < 2 or not (
+        VERIFY_ROUNDS and REVIEWER and AUDIT_TURNS and DOC_TOOLS and PROBE
+    )
     if DOC_TOOLS:
       self.tools += DOC_TOOL_DEFS + ([VIEW_TOOL] if VISION else [])
 
@@ -1896,7 +2027,7 @@ class Agent:
     )
     return ENG_SYSTEM.format(
         workdir=self.session.workdir, doc_tools=doc, mcp=mcp, minutes=minutes
-    )
+    ).replace("/tmp/work", self.scratch)
 
   async def run(self) -> str:
     """Runs the agent tool-calling loop until the task is complete.
@@ -1912,6 +2043,8 @@ class Agent:
         else ""
     )
     sweep = await self.safely(self.sweep(), "") if SWEEP else ""
+    if not self.hired:
+      self.roots = await self.safely(self.copy_project(), [])
     if self.epoch is None:
       await self.safely(self.mark_start(), None)
     left = self.total_sec = self.session.time_left()
@@ -1922,21 +2055,21 @@ class Agent:
         if left is None
         else min(FINISH_MARGIN_SEC, max(left, 0) / 4)
     )
+    self.opening = (
+        self.session.instruction
+        + (OVERVIEW.format(overview=overview) if overview else "")
+        + (APPS_NOTE.format(lists=lists) if lists else "")
+        + (SWEEP_NOTE.format(lines=sweep) if sweep else "")
+    )
     self.messages = [
         {"role": "system", "content": self.system_prompt(mcp, left)},
-        {
-            "role": "user",
-            "content": self.session.instruction
-            + (OVERVIEW.format(overview=overview) if overview else "")
-            + (APPS_NOTE.format(lists=lists) if lists else "")
-            + (SWEEP_NOTE.format(lines=sweep) if sweep else ""),
-        },
+        {"role": "user", "content": self.opening},
     ]
-    self.last_step = time.monotonic()
+    self.last_step = self.began = time.monotonic()
     try:
       return await self.loop()
     finally:
-      for step in (self.restore, self.pack):
+      for step in (self.restore, self.pack, self.adopt, self.dismiss):
         try:
           await step()
         except Exception as exc:  # pylint: disable=broad-exception-caught
@@ -2190,7 +2323,7 @@ class Agent:
     """Records the task container's clock (and a marker file) at the start."""
     try:
       result = await self.session.exec(
-          "date +%s; touch /tmp/.harness_t0 2>/dev/null", 30
+          f"date +%s; touch {self.marker} 2>/dev/null", 30
       )
       self.epoch = int((result.get("output") or "").split()[0])
     except (taskbridge.TaskError, ValueError, IndexError) as exc:
@@ -2198,18 +2331,25 @@ class Agent:
 
   def should_verify(self) -> bool:
     """Whether to ask for a verification round instead of accepting the end."""
-    if self.verified >= VERIFY_ROUNDS or self.wrap_turns is not None:
+    rounds = VERIFY_ROUNDS if self.rounds is None else self.rounds
+    if self.verified >= rounds or self.wrap_turns is not None:
       return False
     left = self.session.time_left()
     return left is None or left > self.finish_margin + VERIFY_MIN_SEC
 
   def over_budget(self) -> bool:
     """Whether a soft budget (tokens or turns) has run out."""
-    used = self.totals["input"] + self.totals["output"]
     return bool(
-        (TOKEN_BUDGET and used >= TOKEN_BUDGET)
-        or (TASK_TOKEN_CAP and used >= TASK_TOKEN_CAP)
+        (self.token_cap and self.used() >= self.token_cap)
         or (MAX_TURNS and self.turns >= MAX_TURNS)
+    )
+
+  def used(self) -> int:
+    """Returns the tokens used so far, those of the second engineer included."""
+    return (
+        self.totals["input"]
+        + self.totals["output"]
+        + (self.second.used() if self.second else 0)
     )
 
   async def inspect_outputs(self) -> tuple[str, list[str]]:
@@ -2220,6 +2360,11 @@ class Agent:
     """
     ref = self.epoch or 0
     quoted = " ".join(shlex.quote(p) for p in self.named)
+    roots = " ".join(
+        self.home + root
+        for root in ("/app", "/filesystem", "/workdir", "/workspace", "/data",
+                     "/output")
+    )
     script = f"""
 ref={ref}
 mtime() {{ stat -c %Y "$1" 2>/dev/null || stat -f %m "$1" 2>/dev/null || echo 0; }}
@@ -2233,15 +2378,15 @@ for p in {quoted}; do
   fi
 done
 echo "@@CHANGED@@"
-if [ -e /tmp/.harness_t0 ]; then newer="-newer /tmp/.harness_t0"; else newer="-newermt @$ref"; fi
+if [ -e {self.marker} ]; then newer="-newer {self.marker}"; else newer="-newermt @$ref"; fi
 changed() {{
   for root in "$@"; do
-    [ -e "$root" ] && find "$root" -xdev \\( -name .git -o -name __pycache__ -o -path /app/tools \\) -prune \\
-      -o -type f $newer -print 2>/dev/null
+    [ -e "$root" ] && find "$root" -xdev \\( -name .git -o -name __pycache__ -o -path /app/tools \\
+      -o -path {SECOND_DIR} \\) -prune -o -type f $newer -print 2>/dev/null
   done | sort -u | head -n 300
 }}
 changed {quoted}
-changed "$(pwd)" /app /filesystem /workdir /workspace /data /output
+changed "$(pwd)" {roots}
 """
     try:
       result = await self.session.exec(script, 120)
@@ -2275,8 +2420,9 @@ changed "$(pwd)" /app /filesystem /workdir /workspace /data /output
     left, shares = self.session.time_left(), [0.0]
     if left is not None and self.total_sec:
       shares.append(1 - left / self.total_sec)
-    used = self.totals["input"] + self.totals["output"]
-    shares += [used / cap for cap in (TOKEN_BUDGET, TASK_TOKEN_CAP) if cap]
+    if self.token_cap:
+      theirs = self.second.used() if self.second else 0
+      shares.append((self.used() - theirs) / max(1, self.token_cap - theirs))
     if MAX_TURNS:
       shares.append(self.turns / MAX_TURNS)
     return max(shares)
@@ -2291,6 +2437,8 @@ changed "$(pwd)" /app /filesystem /workdir /workspace /data /output
     left, gone = self.session.time_left(), 0.0
     if left is not None and self.total_sec:
       gone = 1 - left / self.total_sec
+    if SECOND_AT and gone >= SECOND_AT and not self.hired:
+      await self.safely(self.hire(), None)
     if gone >= LAST_CALL and not self.last_call:
       self.last_call = True
       await self.session.log(f"pace: told to finish, {left:.0f} s left")
@@ -2410,7 +2558,8 @@ changed "$(pwd)" /app /filesystem /workdir /workspace /data /output
     """Lists the files the agent keeps in its scratch folder."""
     try:
       result = await self.session.exec(
-          "find /tmp/work -type f -print 2>/dev/null | sort | head -n 40", 30
+          f"find {self.scratch} -type f -print 2>/dev/null | sort | head -n 40",
+          30,
       )
     except taskbridge.TaskError:
       return []
@@ -2477,6 +2626,9 @@ changed "$(pwd)" /app /filesystem /workdir /workspace /data /output
           f" {'more findings' if self.findings else 'no more findings'}"
       )
       return self.findings and BACKCHECK_PROMPT.format(review=self.findings)
+    second, theirs = "", []
+    if self.roots:
+      second, theirs = await self.safely(self.second_opinion(), ("", []))
     named, files = await self.inspect_outputs()
     found = ""
     if FILE_CHECKS:
@@ -2487,7 +2639,7 @@ changed "$(pwd)" /app /filesystem /workdir /workspace /data /output
     absent = self.absent(files) if FILE_CHECKS else ""
     review = ""
     if REVIEWER:
-      self.findings = await self.review(files, summary)
+      self.findings = await self.review(files, summary, second=second)
       if self.audit_ran_code:  # it may have left files of its own
         named, files = await self.inspect_outputs()
       if self.findings:
@@ -2498,6 +2650,9 @@ changed "$(pwd)" /app /filesystem /workdir /workspace /data /output
                 if AUDIT_TURNS and DOC_TOOLS
                 else "nothing else"
             ),
+            second=SECOND_FILES.format(files="\n".join(theirs[:SECOND_LIST]))
+            if theirs
+            else "",
         )
     await self.session.log(
         f"verification round {self.verified}: {len(files)} changed files"
@@ -2536,7 +2691,7 @@ changed "$(pwd)" /app /filesystem /workdir /workspace /data /output
     )
 
   async def review(
-      self, files: list[str], summary: str, earlier: str = ""
+      self, files: list[str], summary: str, earlier: str = "", second: str = ""
   ) -> str:
     """Asks a fresh model call, without the conversation, to list defects.
 
@@ -2545,24 +2700,19 @@ changed "$(pwd)" /app /filesystem /workdir /workspace /data /output
       summary: The agent's own final answer.
       earlier: Its findings before the agent's corrections, if this is the
         second time.
+      second: What a second engineer made of the same task, for comparison.
 
     Returns:
       The reviewer's findings, or "" if it has none or the call failed.
     """
-    budget, parts = REVIEW_CHARS, []
-    for path, text in await self.produced(files):
-      if budget <= 0:
-        break
-      text = text[: min(15_000, budget)]
-      budget -= len(text)
-      parts.append(f'<file path="{path}">\n{text}\n</file>')
+    texts = await self.texts(files)
     audit = AUDIT_TURNS > 0 and DOC_TOOLS
     code = audit and AUDIT_BASH and await self.guarded(files, True)
     readers = self.app_readers()
     task = f"Task statement:\n<task>\n{self.session.instruction}\n</task>"
     work = (
         "\n\nFiles produced:\n"
-        + ("\n".join(parts) or "(none)")
+        + texts
         + (
             "\n\nThe engineer's calls that may have changed something in the"
             " task's own applications:\n"
@@ -2608,6 +2758,7 @@ changed "$(pwd)" /app /filesystem /workdir /workspace /data /output
                   else task
                   + work
                   + record
+                  + second
                   + (BACKCHECK_NOTE.format(findings=earlier) if earlier else "")
               ),
           },
@@ -2616,6 +2767,8 @@ changed "$(pwd)" /app /filesystem /workdir /workspace /data /output
     if audit:
       turns = max(3, AUDIT_TURNS // 2) if earlier else AUDIT_TURNS
       ways = [AUDIT_BLIND] if AUDITORS < 2 else [False, True]
+      if second:  # there is an independent view already, and more to look at
+        turns, ways = AUDIT_TURNS * 3 // 2, [False]
       if earlier:
         ways = [False]
       try:
@@ -2698,6 +2851,17 @@ changed "$(pwd)" /app /filesystem /workdir /workspace /data /output
           + ", ".join(undone.split("\n"))[:500]
       )
     return result.get("exit_code") == 0
+
+  async def texts(self, files: list[str]) -> str:
+    """Returns the produced files as text, up to REVIEW_CHARS characters."""
+    budget, parts = REVIEW_CHARS, []
+    for path, text in await self.produced(files):
+      if budget <= 0:
+        break
+      text = text[: min(15_000, budget)]
+      budget -= len(text)
+      parts.append(f'<file path="{path}">\n{text}\n</file>')
+    return "\n".join(parts) or "(none)"
 
   async def produced(self, files: list[str]) -> list[tuple[str, str]]:
     """Reads the produced files for the reviewer.
@@ -2882,6 +3046,204 @@ changed "$(pwd)" /app /filesystem /workdir /workspace /data /output
         )
       turn += 1
     return ""
+
+  # --- ple-harness: the second engineer ------------------------------------------
+
+  async def copy_project(self) -> list[str]:
+    """Copies the project as it is at the start, for the second engineer.
+
+    Returns:
+      The folders that were copied, or none if there will be no second engineer.
+    """
+    size = sum(size for size, _ in self.inventory)
+    if size > SECOND_BYTES:
+      await self.session.log(f"no second engineer: {size} bytes to copy")
+      return []
+    result = await self.session.exec(f"to={SECOND_DIR}\n{SECOND_SCRIPT}", 300)
+    lines = (result.get("output") or "").splitlines()
+    roots = [line for line in lines if line.startswith("/")]
+    strange = [p for p in self.named if moved(p, roots) == p]
+    if result.get("exit_code") != 0 or not roots or strange:
+      # both would write a file that is named outside these folders
+      why = f"{', '.join(strange)} not copied" if strange else lines[-1:]
+      await self.session.log(f"no second engineer: {str(why)[:300]}")
+      return []
+    return roots
+
+  async def hire(self, done: bool = False) -> None:
+    """Sets the second engineer to work, unless too little time is left.
+
+    Args:
+      done: Whether the first one has finished. How long that took says how long
+        the second may need.
+    """
+    self.hired = True
+    if not self.roots:
+      return
+    took, left = time.monotonic() - self.began, self.session.time_left()
+    seconds = max(SECOND_SEC, 2 * took) if done else math.inf
+    if left is not None and self.total_sec:
+      seconds = min(seconds, left - (1 - SECOND_END) * self.total_sec)
+    used, cap = self.used(), self.token_cap
+    tokens = int(min(0.4 * cap, 0.85 * cap - used, cap - 1.3 * used))
+    if (
+        seconds < max(VERIFY_MIN_SEC, took / 2 if done else 0)
+        or cap
+        and tokens < max(cap / 50, used / 2 if done else 0)
+    ):
+      await self.session.log(
+          f"no second engineer: {seconds:.0f} s and {tokens} tokens would be left"
+          f" for it, after {took:.0f} s and {used} tokens"
+      )
+      return
+    limited = math.isfinite(seconds)
+    session = Desk(
+        self.session,
+        moved(self.session.instruction, self.roots),
+        SECOND_DIR + self.session.workdir,
+        time.monotonic() + seconds if limited else None,
+    )
+    second = Agent(session)
+    second.home, second.roots = SECOND_DIR, self.roots
+    second.marker, second.scratch = "/tmp/.harness_t1", SECOND_DIR + "/work"
+    second.hired, second.rounds, second.gated = True, 0, True
+    second.named = [moved(p, self.roots) for p in self.named]
+    second.outputs = self.outputs
+    second.inventory = [(n, moved(p, self.roots)) for n, p in self.inventory]
+    second.index, second.not_indexed = self.index, self.not_indexed
+    second.token_cap = tokens if cap else 0
+    second.total_sec = seconds if limited else None
+    second.finish_margin = (
+        min(FINISH_MARGIN_SEC, seconds / 4) if limited else FINISH_MARGIN_SEC
+    )
+    for name in ("output_ceiling", "context_window", "token_limit", "effort",
+                 "can_brief", "responses", "vision_off", "app_kinds"):
+      # what the endpoint was found to refuse, and which applications matter
+      setattr(second, name, getattr(self, name))
+    second.mcp = {name: self.mcp[name] for name in self.app_readers()}
+    mcp = second.offer_apps() if second.mcp else ""
+    second.opening = moved(self.opening, self.roots).replace(
+        "/tmp/work", second.scratch
+    )
+    second.messages = [
+        {
+            "role": "system",
+            "content": second.system_prompt(mcp, seconds if limited else None)
+            + SECOND_PLACE.format(
+                roots=", ".join(self.roots), home=SECOND_DIR
+            )
+            + (SECOND_APPS if self.mcp else ""),
+        },
+        {"role": "user", "content": second.opening},
+    ]
+    self.second = second
+    self.second_task = asyncio.create_task(second.work_alone())
+    await self.session.log(
+        f"second engineer: starts after {took:.0f} s, with"
+        f" {f'{seconds:.0f} s' if limited else 'no time limit'} and"
+        f" {tokens if cap else 'any number of'} tokens"
+    )
+
+  async def work_alone(self) -> None:
+    """Does the task as the second engineer."""
+    try:
+      await self.safely(self.mark_start(), None)
+      self.last_step = self.began = time.monotonic()
+      self.session.final_message = (
+          await self.loop() or self.session.final_message
+      )
+    finally:
+      await self.safely(self.pack(), None)
+      await self.session.log(
+          f"{self.totals['calls']} calls, input {self.totals['input']} (cached"
+          f" {self.totals['cached']}), output {self.totals['output']};"
+          f" {self.turns} turns, {time.monotonic() - self.began:.0f} s"
+      )
+
+  async def dismiss(self) -> None:
+    """Stops the second engineer if it is still at work."""
+    task, self.second_task = self.second_task, None
+    if task is None:
+      return
+    if not task.done():
+      task.cancel()
+      await asyncio.wait({task}, timeout=20)
+    if task.done() and not task.cancelled() and task.exception():
+      exc = task.exception()
+      await self.session.log(
+          f"second engineer failed: {type(exc).__name__}: {exc}"[:500]
+      )
+
+  async def second_done(self) -> list[str]:
+    """Waits until the second engineer is done; returns its files."""
+    if not self.hired:
+      await self.hire(done=True)
+    if self.second_task:
+      left = self.second.session.time_left()
+      await asyncio.wait(
+          {self.second_task},
+          timeout=None if left is None else max(0, left) + SECOND_GRACE,
+      )
+      await self.dismiss()
+    if self.second is None:
+      return []
+    _, files = await self.second.inspect_outputs()
+    return files
+
+  async def second_opinion(self) -> tuple[str, list[str]]:
+    """Returns what the auditor is told of the second engineer's work.
+
+    Returns:
+      The text and the second engineer's files. Both are empty if there is
+      nothing to compare with.
+    """
+    files, second = await self.second_done(), self.second
+    if second is None:
+      return "", []
+    summary = second.session.final_message
+    await self.session.log(
+        f"second engineer: {len(files)} files, a summary of"
+        f" {len(summary)} characters"
+    )
+    if not files and not summary:
+      return "", []
+    return (
+        SECOND_NOTE.format(
+            files=await second.texts(files), summary=summary or "(none)"
+        ),
+        files,
+    )
+
+  async def adopt(self) -> None:
+    """Delivers the second engineer's files where the first one left none.
+
+    If the first one broke off, the second gets the time it needs before that.
+    """
+    left = self.session.time_left()
+    if not self.roots or not self.turns or (left is not None and left < 15):
+      return
+    _, files = await self.inspect_outputs()
+    missing = [name.rstrip("/") for name in await self.missing_names()]
+    if not missing and (files or self.mcp_used):
+      return
+    for copy in await self.second_done():
+      path = copy[len(SECOND_DIR):]
+      if files and not any(
+          path == name or path.startswith(name + "/")
+          if name.startswith("/")
+          else path.endswith("/" + name)
+          for name in missing
+      ):
+        continue
+      # a text that names a file has to name it where the project has it
+      await self.session.exec(
+          f"from={shlex.quote(copy)}; to={shlex.quote(path)};"
+          f" mkdir -p {shlex.quote(posixpath.dirname(path))};"
+          f" if grep -Iq . \"$from\"; then sed 's#{SECOND_DIR}/#/#g' \"$from\""
+          ' > "$to"; else cp -p "$from" "$to"; fi',
+          60,
+      )
+      await self.session.log(f"delivered the second engineer's {path}")
 
   # --- ple-harness: checks of the produced files --------------------------------
 
@@ -3163,14 +3525,18 @@ changed "$(pwd)" /app /filesystem /workdir /workspace /data /output
     index = await self.build_index()
     if not index.docs:
       return "error: there are no documents to search; use bash (grep)"
-    text = index.search(str(query)) or "no line matches"
+    text = self.here(index.search(str(query))) or "no line matches"
     if self.not_indexed:
       text += (
           f"\n[not searched ({len(self.not_indexed)}): "
-          + ", ".join(self.not_indexed[:15])
+          + self.here(", ".join(self.not_indexed[:15]))
           + "]"
       )
     return text
+
+  def here(self, text: str) -> str:
+    """Gives the project's paths in `text` as this engineer knows them."""
+    return moved(text, self.roots) if self.home else text
 
   async def sweep(self) -> str:
     """Lists lines by which one document changes what another requires."""
@@ -3399,8 +3765,10 @@ changed "$(pwd)" /app /filesystem /workdir /workspace /data /output
       await self.session.log(
           f"MCP server {server.name}: {len(server.tools)} tools"
       )
-    if not self.mcp:
-      return ""
+    return self.offer_apps() if self.mcp else ""
+
+  def offer_apps(self) -> str:
+    """Offers the applications' tools; returns what the prompt says of them."""
     functions = [
         {
             "type": "function",
@@ -3518,7 +3886,10 @@ changed "$(pwd)" /app /filesystem /workdir /workspace /data /output
     self.app_files += 1
     name = re.sub(r"[^A-Za-z0-9_-]", "_", tool)[:60]
     end = ".txt" if kind == "text/plain" else mimetypes.guess_extension(kind)
-    path = f"{APP_RESULTS}/{self.app_files:03d}_{name}{end or '.bin'}"
+    path = (
+        f"{self.home or ''}{APP_RESULTS}/{self.app_files:03d}_{name}"
+        f"{end or '.bin'}"
+    )
     try:
       await self.session.write_file(path, data)
     except taskbridge.TaskError as exc:
@@ -4590,6 +4961,11 @@ changed "$(pwd)" /app /filesystem /workdir /workspace /data /output
               f" (similar names: {', '.join(near)})" if near else ""
           )
       if name in self.mcp:
+        if self.home and apps.changed(self.mcp[name][1], args):
+          return (
+              "error: you can only read in the applications. Write in your final"
+              " report what you would do there."
+          )
         return await self.use_app(name, args, audit)
       if name == "mcp_find":
         return self.find_mcp(str(args.get("query", "")))
@@ -4639,7 +5015,7 @@ changed "$(pwd)" /app /filesystem /workdir /workspace /data /output
       The resolved container path string.
     """
     return (
-        path
+        self.here(path)
         if path.startswith("/")
         else posixpath.join(self.session.workdir, path)
     )
@@ -4660,7 +5036,7 @@ changed "$(pwd)" /app /filesystem /workdir /workspace /data /output
     if left is not None:
       cap = min(cap, max(1, int(left - self.finish_margin)))
     result = await self.session.exec(
-        command, taskbridge.positive_int(timeout_sec, 120, cap)
+        self.here(command), taskbridge.positive_int(timeout_sec, 120, cap)
     )
     note = " (timed out)" if result.get("timed_out") else ""
     return (
@@ -4711,7 +5087,7 @@ changed "$(pwd)" /app /filesystem /workdir /workspace /data /output
       Confirmation string with the resulting file size in bytes.
     """
     size = await self.session.write_file(
-        self.path(path), content, append=bool(append)
+        self.path(path), self.here(content), append=bool(append)
     )
     return f"{path} now holds {size} bytes"
 
@@ -4731,6 +5107,9 @@ changed "$(pwd)" /app /filesystem /workdir /workspace /data /output
       ambiguous.
     """
     text = (await self.session.read_file(self.path(path))).decode("utf-8")
+    if old_text not in text:
+      old_text = self.here(old_text)
+    new_text = self.here(new_text)
     count = text.count(old_text) if old_text else 0
     if count == 0:
       return f"error: old_text was not found in {path}"
