@@ -56,6 +56,10 @@ SETTINGS = frozenset(
 )
 # arguments that say how many records a list tool returns
 SIZES = ("limit", "page_size", "per_page", "pagesize", "max_results", "top")
+# arguments that say which folder a list tool looks into
+FOLDERS = (
+    "path", "folder", "directory", "dir", "folder_path", "directory_path",
+)
 # how an answer says how many records there are in all
 TOTALS = ("total", "total_count", "total_available")
 # fields worth a column in a list of records, in this order
@@ -406,13 +410,42 @@ def value_for(
   )
 
 
-def on_disk(records: list[dict[str, Any]], names: set[str]) -> bool:
-  """Whether a list only shows files that the project folders have too."""
-  found = [
-      posixpath.basename(str(r.get("path") or r.get("name") or "")).lower()
+def folder_argument(tool: dict[str, Any]) -> str | None:
+  """The argument that tells a list tool which folder to list, or None."""
+  props, _, _ = arguments(tool)
+  return next((name for name in FOLDERS if name in props), None)
+
+
+def is_folder(record: dict[str, Any]) -> bool:
+  """Whether a listed record is a folder, whose own list says what it holds."""
+  kind = str(record.get("type") or record.get("kind") or "").lower()
+  return kind in ("folder", "directory", "dir") or any(
+      record.get(k) is True for k in ("is_folder", "is_directory", "is_dir")
+  )
+
+
+def not_on_disk(
+    records: list[dict[str, Any]], names: set[str]
+) -> list[dict[str, Any]] | None:
+  """Of a list of files, those that the project folders do not have.
+
+  Args:
+    records: What a list tool listed.
+    names: The names of the files in the project folders, in lower case.
+
+  Returns:
+    The files, or None if most of the records are no files there: then it is a
+    list of something else.
+  """
+  other = [
+      r
       for r in records
+      if posixpath.basename(
+          str(r.get("path") or r.get("name") or "").rstrip("/")
+      ).lower()
+      not in names
   ]
-  return sum(n in names for n in found) >= 0.8 * len(found) if found else False
+  return other if records and len(other) * 2 < len(records) else None
 
 
 def fit(blocks: list[list[str]], limit: int) -> str:

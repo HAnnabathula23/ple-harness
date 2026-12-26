@@ -218,6 +218,7 @@ SURVEY_CALL_SEC = 30
 SURVEY_AT_ONCE = 4  # calls that run together; the evaluator allows 8
 SURVEY_LISTS = 40
 SURVEY_ROWS = 200
+SURVEY_FOLDERS = 100
 SURVEY_RECORDS = 400
 SURVEY_CHARS = min(16_000, COMPACT_AT_TOKENS // 5)
 APP_RECORDS = "/tmp/app_records"  # one text file per record goes there
@@ -3283,13 +3284,24 @@ changed "$(pwd)" /app /filesystem /workdir /workspace /data /output
       args = apps.list_arguments(t)
       if args is None or len(lists) >= SURVEY_LISTS or time.monotonic() > end:
         continue
-      if records := await self.app_rows(server, t, args, end):
+      records = await self.app_rows(server, t, args, end)
+      if (argument := apps.folder_argument(t)) and records:
+        records = await self.in_folders(
+            server, t, args, argument, records, end
+        )
+      if records:
         lists.append((name, server, t, records))
     # the short lists first: if time runs out, more kinds of records are read
     for name, server, t, records in sorted(lists, key=lambda e: len(e[3])):
       head = f"{name}: {len(records)} records"
-      if apps.on_disk(records, disk):
-        blocks.append([f"{head}, files that the project folders have too"])
+      other = apps.not_on_disk(records, disk)
+      if other is not None:
+        head += ", files that the project folders have too"
+        blocks.append(
+            [f"{head}, except these {len(other)}"] + apps.table(other)
+            if other
+            else [head]
+        )
         continue
       folder = await self.app_texts(server, t, records, end)
       if folder:
@@ -3344,6 +3356,50 @@ changed "$(pwd)" /app /filesystem /workdir /workspace /data /output
       records += page
       more = apps.next_arguments(t, more, data, len(page), len(records))
     return records[:SURVEY_ROWS]
+
+  async def in_folders(
+      self, server: MCPServer, t: dict[str, Any], args: dict[str, Any],
+      argument: str, records: list[dict[str, Any]], end: float,
+  ) -> list[dict[str, Any]]:
+    """Looks into the folders that a list tool lists, and those inside them.
+
+    Args:
+      server: The tool's server.
+      t: The list tool.
+      args: What it was given for the first list.
+      argument: The one that says which folder to list.
+      records: The first list.
+      end: When to stop.
+
+    Returns:
+      The files in all the folders, and the folders in which none were found.
+    """
+    slots = asyncio.Semaphore(SURVEY_AT_ONCE)
+
+    async def inside(path: str) -> list[dict[str, Any]]:
+      async with slots:
+        return await self.app_rows(server, t, {**args, argument: path}, end)
+
+    found: dict[str, dict[str, Any]] = {}
+    looked: set[str] = set()
+    while records and len(found) < SURVEY_ROWS:
+      folders = {}
+      for r in records:
+        path = str(r.get("path") or r.get("name") or "")
+        if not apps.is_folder(r):
+          found[path] = r
+        elif path and path not in looked:
+          folders[path] = r
+      if len(looked) + len(folders) > SURVEY_FOLDERS:
+        found.update(folders)
+        break
+      looked.update(folders)
+      pages = await asyncio.gather(*map(inside, folders))
+      found.update(
+          (path, r) for (path, r), page in zip(folders.items(), pages) if not page
+      )
+      records = [r for page in pages for r in page]
+    return list(found.values())[:SURVEY_ROWS]
 
   async def app_texts(
       self, server: MCPServer, t: dict[str, Any],

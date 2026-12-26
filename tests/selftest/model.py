@@ -32,6 +32,13 @@ LOOK = (
     " $(cat $d/* | wc -c) bytes\"; head -c 1500 $d/1.txt; done"
 )
 LOOKED = "This was a scripted look at the task. Nothing was delivered."
+SHOWN = re.compile(r"(?s)<task_applications.*?</task_applications>")
+
+
+def looked(messages: list[dict]) -> str:
+  """The final answer for a real task, with the lists the first prompt held."""
+  shown = SHOWN.search(str(messages[1].get("content")))
+  return f"{LOOKED}\n\n{shown[0]}" if shown else LOOKED
 
 
 def look_around(messages: list[dict]) -> tuple[str, list[tuple[str, dict]]]:
@@ -46,7 +53,7 @@ def look_around(messages: list[dict]) -> tuple[str, list[tuple[str, dict]]]:
     # without knowing how a tool takes its arguments: one of the two works
     return "", [("mcp_call", {"tool": name, "arguments": args})
                 for name in names[:4] for args in ({}, {"request": {}})]
-  return LOOKED, []
+  return looked(messages), []
 
 
 def reply(req: dict) -> tuple[str, list[tuple[str, dict]]]:
@@ -55,7 +62,9 @@ def reply(req: dict) -> tuple[str, list[tuple[str, dict]]]:
   if "checking engineer" in str(messages[0].get("content")):
     return "No defects found.", []  # the auditor's conversation
   if "/app/files/loads.csv" not in str(messages[1:2]):
-    return (LOOKED, []) if req.get("tool_choice") == "none" else look_around(messages)
+    if req.get("tool_choice") == "none":
+      return looked(messages), []
+    return look_around(messages)
   worked = any(m["role"] == "assistant" for m in messages)
   if worked or req.get("tool_choice") == "none":
     return DONE, []

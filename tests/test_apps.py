@@ -315,6 +315,48 @@ async def test_survey(d):
 
 
 @in_folder
+async def test_survey_of_folders(d):
+  tree = {"": ["/Plans", "/Mail", "/notes.txt"], "/Plans": ["/Plans/Old", "/Plans/a.pdf"],
+          "/Plans/Old": ["/Plans/Old/b.pdf", "/Plans"], "/Mail": []}
+
+  def listed(path):
+    return {"structuredContent": {"files": [
+        {"name": os.path.basename(p), "path": p,
+         "type": "folder" if p in tree else "file"} for p in tree[path]]}}
+
+  async def survey(on_disk, limit=100):
+    session = Gateway(d)
+    session.tools = [tool("store_list_files", request=True, path=TEXT)]
+    answer = session.answer
+    session.answer = lambda name, args: (
+        listed(args["request"].get("path", "")) if name == "store_list_files"
+        else answer(name, args))
+    agent = await connected(session)
+    agent.inventory = [(1, f"{d}/in/{name}") for name in on_disk]
+    kept, harness.SURVEY_FOLDERS = harness.SURVEY_FOLDERS, limit
+    try:
+      return await agent.survey_apps(), session.called
+    finally:
+      harness.SURVEY_FOLDERS = kept
+
+  # every folder is looked into once, though one lists the folder above it
+  said, called = await survey([])
+  assert len(called) == 4 and "store_list_files: 4 records" in said, (said, called)
+  for path in ("/Mail", "/notes.txt", "/Plans/a.pdf", "/Plans/Old/b.pdf"):
+    assert path in said, said
+  # what the project folders have too is not listed again
+  said, _ = await survey(["Notes.txt", "a.pdf", "b.pdf"])
+  assert "project folders have too, except these 1" in said, said
+  assert "/Mail" in said and "a.pdf" not in said, said
+  tree["/Mail"] = ["/Mail/a.pdf"]
+  said, _ = await survey(["Notes.txt", "a.pdf", "b.pdf"])
+  assert said.endswith("4 records, files that the project folders have too"), said
+  # a store with too many folders is listed as far as it was looked into
+  said, called = await survey([], 2)
+  assert len(called) == 3 and "/Plans/Old" in said and "b.pdf" not in said, said
+
+
+@in_folder
 async def test_survey_under_trouble(d):
   kept = harness.APP_RECORDS, harness.SURVEY_SEC
   harness.APP_RECORDS = f"{d}/records"
