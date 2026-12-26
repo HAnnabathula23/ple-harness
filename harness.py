@@ -3423,6 +3423,9 @@ changed "$(pwd)" /app /filesystem /workdir /workspace /data /output
       result = "error: no answer before the task's time was up"
     except (taskbridge.TaskError, RuntimeError) as exc:
       result = f"error: {exc}"  # it may have been done all the same
+    if result.startswith("error") and apps.misfit(t, args):
+      schema = json.dumps(t.get("inputSchema") or {}, ensure_ascii=False)
+      result += f"\nThe parameters of {name}: {clip(schema, 4000)}"
     if apps.changed(t, args):
       self.app_kinds.add(apps.split_name(t["name"])[0])
       self.app_calls.append(

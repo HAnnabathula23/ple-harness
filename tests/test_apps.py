@@ -631,6 +631,12 @@ async def test_calls_that_change_nothing(d):
   assert agent.app_calls == [
       '- wiki_mcp_delete_page {"request": {"id": 41}} -> error: http: broke'
   ], agent.app_calls
+  # a call with the wrong arguments is answered with the right ones
+  session.answers["wiki_mcp_get_page"] = taskbridge.TaskError("unexpected 'id'")
+  wrong = await agent.run_tool("apps__wiki_mcp_get_page", {"id": 41})
+  assert "The parameters of apps__wiki_mcp_get_page: {" in wrong, wrong
+  right = await agent.run_tool("apps__wiki_mcp_get_page", {"request": {"id": 41}})
+  assert "The parameters of" not in right, right
   # a task without applications says nothing of them
   assert harness.Agent(Session(d)).calls_note() == ""
 

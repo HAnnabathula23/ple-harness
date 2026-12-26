@@ -214,6 +214,20 @@ def arguments(
   return props, list(schema.get("required") or []), None
 
 
+def misfit(tool: dict[str, Any], args: dict[str, Any]) -> bool:
+  """Whether a call lacks an argument, or has one the tool does not know."""
+  known, required, wrapper = arguments(tool)
+  if wrapper:
+    inner = args.get(wrapper)
+    if not isinstance(inner, dict):
+      return bool(args or required)
+    args = inner
+  return bool(known) and (
+      any(name not in known for name in args)
+      or any(name not in args for name in required)
+  )
+
+
 def wrapped(args: dict[str, Any], wrapper: str | None) -> dict[str, Any]:
   """Puts arguments into the object that a tool expects them in, if any."""
   return {wrapper: args} if wrapper else args
