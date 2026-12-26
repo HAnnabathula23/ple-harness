@@ -343,6 +343,9 @@ async def test_survey_under_trouble(d):
         f"{d}/records/wiki_mcp_list_pages/12.txt")
     # a disk that is full costs the files, not the lists
     agent = await connected(Gateway(d))
+    await agent.survey_apps()
+    kept_texts = [text for _, text in agent.app_records]
+    agent = await connected(Gateway(d))
 
     async def full(*_args, **_kwargs):
       raise taskbridge.TaskError("no space left")
@@ -350,6 +353,11 @@ async def test_survey_under_trouble(d):
     agent.session.write_file = full
     text = await agent.survey_apps()
     assert "Page 3" in text and "as text in" not in text, text
+    # and every record can still be found, under a name that is no path
+    assert [text for _, text in agent.app_records] == kept_texts != []
+    found = (await agent.build_index()).search("limit of page 4[12]")
+    assert found.count("wiki_mcp_list_pages record ") == 2, found
+    assert "/records/" not in found, found
     # when its time is over, the lists it has are shown, and it says so
     agent = await connected(Gateway(d))
     asked = agent.survey_call

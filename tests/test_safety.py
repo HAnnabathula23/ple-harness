@@ -552,6 +552,18 @@ async def test_unchecked_files(d):
   assert read(path) == '{"v": 2}'
 
 
+def running(pid):
+  """Says whether a process runs. An ended one may still wait to be collected."""
+  try:
+    os.kill(pid, 0)
+    with open(f"/proc/{pid}/stat", encoding="utf-8") as stat:
+      return stat.read().rpartition(")")[2].split()[0] != "Z"
+  except ProcessLookupError:
+    return False
+  except FileNotFoundError:  # no /proc, or it ended just now
+    return not os.path.exists("/proc/self")
+
+
 def test_reader_process():
   """What a document does to its reader never reaches the harness."""
   async def fails(why, fn, *args):
@@ -619,9 +631,7 @@ def test_reader_process():
   last = asyncio.run(start())
   asyncio.run(closing(run()))  # and it works in another event loop
   for _ in range(100):  # which ends the first one's process
-    try:
-      os.kill(last, 0)
-    except ProcessLookupError:
+    if not running(last):
       break
     time.sleep(0.05)
   else:

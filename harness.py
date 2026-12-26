@@ -3383,16 +3383,20 @@ changed "$(pwd)" /app /filesystem /workdir /workspace /data /output
     room = SURVEY_RECORDS - len(self.app_records)
     texts = await asyncio.gather(*map(text_of, records[: max(0, room)]))
     folder = f"{APP_RECORDS}/{re.sub(r'[^A-Za-z0-9_-]', '_', t['name'])}"
+    written = bool(texts)
     for n, text in enumerate(texts, 1):
       path = f"{folder}/{n}.txt"
-      try:
-        await self.session.write_file(path, text + "\n")
-      except taskbridge.TaskError as exc:  # search_documents still has them
-        await self.session.log(f"applications: {path} not written: {exc}")
-        folder = ""
-        break
-      self.app_records.append((path, text))
-    return folder if texts else ""
+      if written:
+        try:
+          await self.session.write_file(path, text + "\n")
+        except taskbridge.TaskError as exc:
+          await self.session.log(f"applications: {path} not written: {exc}")
+          written = False
+      # search_documents has every text, but may not name a file that is not there
+      self.app_records.append(
+          (path if written else f"{t['name']} record {n}", text)
+      )
+    return folder if written else ""
 
   def find_mcp(self, query: str) -> str:
     """Finds MCP tools matching `query` and formats their schemas.
