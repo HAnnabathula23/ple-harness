@@ -62,14 +62,17 @@ CHANGE = re.compile(
     r"|\bis (?:hereby )?(?:void|withdrawn|revoked|rescinded)\b"
     r"|\bno longer (?:valid|applies|applicable|required|acceptable)\b"
     r"|\b(?:revised|changed|increased|reduced|amended) (?:to|from)\b"
-    r"|\bdo not use\b|\bnot for construction\b",
+    r"|\bdo not use\b|\bnot for construction\b"
+    # how engtools.to_text shows comments, markups and tracked changes
+    r"|^\[(?:markup|comment on)\b|^- [^:]{1,60}, \d{4}-\d\d-\d\d\b|\{[+-]|~~",
     re.I,
 )
 # longest search with one pattern, in seconds
 SEARCH_SEC = 20
 # how engtools.to_text marks where a page, slide or sheet starts
 SEGMENT = re.compile(
-    r"^(?:--- ((?:page|slide) \d+) ---|=== (sheet '.*') \(.*\) ===)$"
+    r"^(?:--- ((?:page|slide) \d+) ---|=== (sheet '.*') \(.*\) ==="
+    r"|=== (.+) ===)$"  # a file in an archive or a mail
 )
 
 
@@ -142,9 +145,7 @@ def _saved_values(
         io.BytesIO(data), data_only=True, read_only=True
     )
     rows = {r for r, _ in want}
-    sheet = book[title]
-    sheet.reset_dimensions()
-    for r, row in enumerate(sheet.iter_rows(values_only=True), start=1):
+    for r, row in engtools.sheet_rows(book[title]):
       if r in rows:
         for c, value in enumerate(row, start=1):
           if (r, c) in want:
@@ -419,11 +420,13 @@ class DocIndex:
 
   def add(self, path: str, text: str) -> None:
     """Adds a document's text as engtools.to_text gives it."""
-    place, lines = "", []
+    place, part, lines = "", "", []
     for line in text.splitlines():
       m = SEGMENT.match(line.strip())
-      if m:
-        place = m.group(1) or m.group(2)
+      if m and m.group(3):
+        place = part = m.group(3)
+      elif m:
+        place = (part and part + ", ") + (m.group(1) or m.group(2))
       elif line.strip():
         lines.append((place, " ".join(line.split())))
     self.docs[path] = lines

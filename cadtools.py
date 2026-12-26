@@ -36,6 +36,7 @@ import math
 import re
 import sys
 import time
+import zipfile
 from typing import Any, Iterable
 
 DXF_UNITS = {
@@ -684,6 +685,63 @@ def ifc_text(path: str, only: str | None = None, max_rows: int = 400) -> str:
       out.append(f"[... {len(group) - max_rows} more: raise max_rows]")
     if not detail:
       out.append(f'[property sets: read again with sheet="{kind}"]')
+  return "\n".join(out)
+
+
+# properties of FreeCAD objects that say how they look, not what they are
+FREECAD_VIEW = re.compile(
+    r"^(Label2?|Visibility|ShowInTree|_.*|Map.*|Attach.*|.*Path|.*Tolerance|Shape"
+    r"|Refine|Proxy|.*Closed|MakerMode|Placement|Id|Uid|License.*|Company)$")
+
+
+def fcstd_text(data: bytes) -> str:
+  """Lists the objects of a FreeCAD file with their dimensions and tables."""
+  from lxml import etree  # pylint: disable=g-import-not-at-top
+
+  with zipfile.ZipFile(io.BytesIO(data)) as z:
+    root = etree.fromstring(z.read("Document.xml"))
+  kinds = {
+      o.get("name"): o.get("type") for o in root.iterfind("Objects/Object")}
+  out = [f"[FreeCAD document, {len(kinds)} objects; lengths in mm]"]
+  for item in root.iterfind("ObjectData/Object"):
+    name, facts, label, rows = item.get("name"), [], "", []
+    for p in item.iterfind("Properties/Property"):
+      key, value = p.get("name"), next(
+          (v for v in p if isinstance(v.tag, str)), None)
+      if value is None:
+        continue
+      text = value.get("value") or ""
+      if key == "Label":
+        label = text
+      elif key == "Placement":
+        at = [float(value.get(k) or 0) for k in ("Px", "Py", "Pz")]
+        turn = [float(value.get(k) or 0) for k in ("Q0", "Q1", "Q2", "Q3")]
+        if any(at):
+          facts.append("at (" + ", ".join(_n(v) for v in at) + ")")
+        if any(abs(v) > 1e-9 for v in turn[:3]):
+          facts.append("turned by the quaternion ("
+                       + ", ".join(_n(v) for v in turn) + ")")
+      elif value.tag == "Cells":
+        rows += [
+            f"  {c.get('address')}: {c.get('content')}"
+            + (f" (named {c.get('alias')})" if c.get("alias") else "")
+            for c in value.iterfind("Cell") if c.get("content")]
+      elif value.tag == "ExpressionEngine":
+        rows += [f"  {e.get('path')} = {e.get('expression')}"
+                 for e in value.iterfind("Expression")]
+      elif value.tag == "ConstraintList":
+        rows += [
+            f"  constraint {c.get('Name') or c.get('Type')}: {c.get('Value')}"
+            for c in value.iterfind("Constrain") if float(c.get("Value") or 0)]
+      elif value.tag == "LinkList":
+        facts.append(f"{key}: " + ", ".join(
+            v.get("value") or "" for v in value.iterfind("Link")))
+      elif value.tag in ("Float", "Integer", "String", "Link") and text and (
+          not FREECAD_VIEW.match(key)):
+        facts.append(f"{key} {_n(float(text)) if value.tag == 'Float' else text}")
+    out.append(
+        f"{label or name} [{name}, {kinds.get(name, '?')}]: " + "; ".join(facts))
+    out += rows[:200]
   return "\n".join(out)
 
 

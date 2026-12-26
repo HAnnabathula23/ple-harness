@@ -179,8 +179,10 @@ MAX_FETCH_BYTES = 80_000_000
 # documents search_documents covers, and its limits
 INDEX_EXT = {
     ".pdf", ".docx", ".docm", ".xlsx", ".xlsm", ".pptx", ".eml", ".txt",
-    ".md", ".html", ".htm", ".csv", ".dxf",
+    ".md", ".html", ".htm", ".csv", ".dxf", ".fcstd",
 }
+# how engtools.to_text shows comments, markups, tracked and struck-out text
+MARKED = re.compile(r"^\[(?:markup|comment|tracked changes|~~text~~)")
 INDEX_FILES = 250
 INDEX_FILE_BYTES = 30_000_000
 INDEX_SEC = 240
@@ -943,9 +945,12 @@ DOC_TOOL_DEFS = [
     tool(
         "read_document",
         "Read a file from the task container as text: PDF (page by page, the"
-        " first 40 pages unless you pass pages), Word .docx (headings, tables"
-        " and comments), Excel .xlsx (sheet by sheet, with row numbers),"
-        " PowerPoint .pptx, e-mail .eml, or any text file. A DXF drawing comes"
+        " first 40 pages unless you pass pages), Word .docx, Excel .xlsx (sheet"
+        " by sheet, with row numbers), PowerPoint .pptx, e-mail .eml with its"
+        " attachments, or any text file. It also shows what python-docx,"
+        " openpyxl and pdftotext leave out: tracked changes, comments, PDF"
+        " markups, clause numbers, struck-out text, and hidden rows and sheets."
+        " A DXF drawing comes"
         " as tables by layer: texts, dimensions, blocks, closed outlines with"
         " their areas, lines and circles. An IFC model comes as tables by"
         " element type: section, end points, extents, storey and material,"
@@ -962,7 +967,7 @@ DOC_TOOL_DEFS = [
             "description": (
                 "Read only this sheet of a workbook, this layer of a DXF"
                 " drawing, this element type of an IFC model (e.g. IfcBeam,"
-                " with its property sets), or this file of a .zip."
+                " with its property sets), or this file of a .zip or an .eml."
             ),
         },
         max_rows={
@@ -1050,16 +1055,19 @@ SEARCH_TOOL = tool(
 DOC_TOOL_DEFS.append(SEARCH_TOOL)
 VIEW_TOOL = tool(
     "view_pages",
-    "Look at PDF pages or an image file as pictures, to read drawings,"
-    " diagrams, markups, stamps and tables that text extraction misses. Up to"
-    " 4 pages per call. crop zooms into part of the page: [x0, y0, x1, y1] as"
+    "Look at PDF pages, an image file or the pictures inside an Office file, to"
+    " read drawings, diagrams, markups, stamps and tables that text extraction"
+    " misses. Up to 4 pages per call. crop zooms into part of the page: [x0, y0, x1, y1] as"
     " fractions of its width and height from the top left, e.g. [0.5, 0.5, 1,"
     " 1] is the bottom-right quarter (often the title block).",
     ["path"],
     path={"type": "string"},
     pages={
         "type": "string",
-        "description": "PDF pages, e.g. '3' or '1-2' (default the first).",
+        "description": (
+            "PDF pages, e.g. '3' or '1-2' (default the first); for an Office"
+            " file, the numbers of its pictures."
+        ),
     },
     crop={
         "type": "array",
@@ -3515,9 +3523,14 @@ changed "$(pwd)" {roots}
         self.not_indexed.append(path)
         continue
       self.index.add(path, text)
+    marked = sum(
+        any(MARKED.search(line) for _, line in lines)
+        for lines in self.index.docs.values()
+    )
     await self.session.log(
         f"indexed {len(self.index.docs)} documents in"
-        f" {time.monotonic() - started:.0f} s; {len(self.not_indexed)} left out"
+        f" {time.monotonic() - started:.0f} s; {len(self.not_indexed)} left out;"
+        f" {marked} with comments, markups or tracked changes"
     )
     return self.index
 

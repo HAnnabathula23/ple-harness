@@ -18,8 +18,9 @@ The task container may not have PDF, Office or image libraries, so the harness
 reads a file's bytes over the serve protocol and converts them here:
 
 - `to_text(name, data, ...)`: PDF, Word, Excel, PowerPoint, e-mail and plain
-  text files as text, page by page or sheet by sheet; DXF drawings as tables
-  (cadtools.py); zip archives file by file.
+  text files as text, page by page or sheet by sheet, with comments, markups and
+  tracked changes (officetext.py); DXF drawings as tables (cadtools.py); zip
+  archives and attachments file by file.
 - `render(name, data, ...)`: PDF pages or images as PNG data URLs for a vision
   model, with an optional crop to zoom into part of a drawing.
 - `markdown_to_docx(text)` and `sheets_to_xlsx(spec)`: real Office files from
@@ -35,13 +36,16 @@ import csv
 import datetime
 import email
 import email.policy
+import html as html_escapes
 import io
 import json
+import posixpath
 import re
 import zipfile
-from typing import Any
+from typing import Any, Iterator
 
 import cadtools
+import officetext
 
 TEXT_EXT = {
     ".txt", ".md", ".csv", ".tsv", ".json", ".yaml", ".yml", ".py", ".xml",
@@ -49,6 +53,7 @@ TEXT_EXT = {
     ".tex", ".js", ".ts", ".sh", ".inp", ".out", ".dat", ".fds", ".csv~",
 }
 IMAGE_EXT = {".png", ".jpg", ".jpeg", ".gif", ".bmp", ".tif", ".tiff", ".webp"}
+OFFICE_EXT = {".docx", ".docm", ".dotx", ".xlsx", ".xlsm", ".xltx", ".pptx", ".pptm"}
 # A rendered image's longest side, in pixels: enough to read drawing text
 # without sending more than a vision model downsamples to anyway.
 MAX_SIDE = 1568
@@ -107,14 +112,24 @@ def pdf_text(data: bytes, pages: Any = None) -> str:
     count = len(pdf)
     chosen = parse_pages(pages, count, 40)
     parts = [f"[PDF, {count} pages; showing {len(chosen)}]"]
+    parts += _pdf_contents(pdf) if len(chosen) < count and not pages else []
+    attached = [
+        pdf.get_attachment(n).get_name() for n in range(pdf.count_attachments())]
+    if attached:
+      parts.append(f"[files attached to the PDF: {', '.join(attached)}]")
     sparse = 0
     for i in chosen:
       page = pdf[i]
-      text = page.get_textpage().get_text_range()
+      textpage = page.get_textpage()
+      text = textpage.get_text_range()
       text = re.sub(r"[ \t]+\n", "\n", text.replace("\r\n", "\n")).strip()
       if len(text) < 80:
         sparse += 1
       parts.append(f"--- page {i + 1} ---\n{text or '(no text layer)'}")
+      try:
+        parts += officetext.pdf_markups(page, textpage)
+      except Exception as exc:  # pylint: disable=broad-exception-caught
+        parts.append(f"[markups not read: {type(exc).__name__}]")
     if chosen and sparse >= max(1, len(chosen) // 2):
       parts.append(
           "[little or no text on some pages: they may be drawings or scans;"
@@ -130,7 +145,32 @@ def pdf_text(data: bytes, pages: Any = None) -> str:
     pdf.close()
 
 
+def _pdf_contents(pdf: Any) -> list[str]:
+  """The bookmarks of a long document, to find the pages to read."""
+  lines = []
+  try:
+    for mark in pdf.get_toc(max_depth=3):
+      target = mark.get_dest()
+      page = None if target is None else target.get_index()
+      lines.append(
+          f"{'  ' * mark.level}{mark.get_title()}"
+          + (f", page {page + 1}" if page is not None else ""))
+      if len(lines) >= 120:
+        break
+  except Exception:  # pylint: disable=broad-exception-caught
+    return []
+  return ["[bookmarks]", *lines] if lines else []
+
+
 def docx_text(data: bytes) -> str:
+  """A Word file as text, with everything that officetext.py can find in it."""
+  try:
+    return officetext.docx_text(data)
+  except Exception:  # pylint: disable=broad-exception-caught
+    return _docx_simple(data)  # an unusual file; better its plain text than none
+
+
+def _docx_simple(data: bytes) -> str:
   import docx  # pylint: disable=g-import-not-at-top
   from docx.table import Table  # pylint: disable=g-import-not-at-top
   from docx.text.paragraph import Paragraph  # pylint: disable=g-import-not-at-top
@@ -194,12 +234,25 @@ def _docx_comments(data: bytes) -> str:
   return "\n".join(lines)
 
 
+def sheet_rows(ws: Any) -> Iterator[tuple[int, tuple[Any, ...]]]:
+  """The rows of a sheet with their numbers; none if the sheet is a chart."""
+  if hasattr(ws, "reset_dimensions"):
+    # else every row is filled up to the last column, for a stray cell in the
+    # far corner billions of cells
+    ws.reset_dimensions()
+    yield from enumerate(ws.iter_rows(values_only=True), start=1)
+
+
 def xlsx_text(
     data: bytes, sheet: str | None = None, max_rows: int = 400,
     formulas: bool = False,
 ) -> str:
   import openpyxl  # pylint: disable=g-import-not-at-top
 
+  try:
+    extras = officetext.sheet_extras(data)
+  except Exception:  # pylint: disable=broad-exception-caught
+    extras = {}  # the values are worth more than what stands beside them
   wb = openpyxl.load_workbook(
       io.BytesIO(data), data_only=not formulas, read_only=True
   )
@@ -210,29 +263,9 @@ def xlsx_text(
     if sheet and sheet not in names:
       out.append(f"[no sheet named {sheet!r}; showing all]")
     for name in chosen:
-      ws = wb[name]
-      try:
-        dims = ws.calculate_dimension()
-      except (ValueError, AttributeError):
-        dims = "unknown size"
-      out.append(f"=== sheet {name!r} ({dims}) ===")
-      # else every row is filled up to the last column, for a stray cell in the
-      # far corner billions of cells
-      ws.reset_dimensions()
-      shown = 0
-      for r, row in enumerate(ws.iter_rows(values_only=True), start=1):
-        if all(v is None for v in row):
-          continue
-        cells = [_cell(v) for v in row]
-        while cells and cells[-1] == "":
-          cells.pop()
-        out.append(f"{r}\t" + "\t".join(cells))
-        shown += 1
-        if shown >= max_rows:
-          out.append(
-              f"[stopped after {max_rows} rows; pass max_rows to see more]"
-          )
-          break
+      out += _sheet_text(
+          wb[name], name, extras.get(name) or officetext.SheetExtras(), max_rows
+      )
     if not formulas:
       out.append(
           "[values as last saved; pass formulas=true to see the formulas]"
@@ -242,23 +275,91 @@ def xlsx_text(
     wb.close()
 
 
+def _sheet_text(
+    ws: Any, name: str, extras: officetext.SheetExtras, max_rows: int
+) -> list[str]:
+  """One worksheet: its rows, with comments under the row they belong to."""
+  try:
+    dims = ws.calculate_dimension()
+  except (ValueError, AttributeError):
+    dims = "unknown size"
+  out = [f"=== sheet {name!r} ({dims}{extras.state and ', hidden sheet'}) ==="]
+  if extras.columns:
+    out.append(f"[hidden columns: {extras.columns}]")
+  comments: dict[int, list[str]] = {}
+  for cell, texts in extras.comments.items():
+    number = re.sub(r"\D", "", cell or "")
+    if number:
+      comments.setdefault(int(number), []).extend(
+          f"[comment on {cell}: {text}]" for text in texts)
+  struck: dict[int, list[int]] = {}
+  for cell in extras.struck:
+    letters, number = re.fullmatch(r"([A-Z]+)(\d+)", cell).groups()
+    column = 0
+    for c in letters:
+      column = 26 * column + ord(c) - 64
+    struck.setdefault(int(number), []).append(column - 1)
+  shown, head = 0, None
+  for r, row in sheet_rows(ws):
+    if all(v is None for v in row):
+      continue
+    cells = [_cell(v) for v in row]
+    for n in struck.get(r, ()):
+      if n < len(cells) and cells[n]:
+        cells[n] = f"~~{cells[n]}~~"
+    while cells and cells[-1] == "":
+      cells.pop()
+    hidden = " (hidden)" if r in extras.rows else ""
+    out.append(f"{r}{hidden}\t" + "\t".join(cells))
+    out += comments.pop(r, [])
+    head = head or r
+    shown += 1
+    if shown >= max_rows:
+      out.append(f"[stopped after {max_rows} rows; pass max_rows to see more]")
+      break
+  for _, texts in sorted(comments.items()):
+    out += texts
+  if struck:
+    out.append("[~~text~~ is struck out in the sheet]")
+  # the colour of a header row says nothing
+  fills = [
+      f"#{colour}: {officetext.ranges(cells)[:160]}"
+      for colour, cells in extras.fills.items()
+      if any(re.sub(r"\D", "", c) != str(head) for c in cells)]
+  if fills:
+    out.append(f"[cells with a fill colour: {'; '.join(fills[:6])}]")
+  return out + extras.below
+
+
 def pptx_text(data: bytes) -> str:
   import pptx  # pylint: disable=g-import-not-at-top
 
   pres = pptx.Presentation(io.BytesIO(data))
+  shown = [n.rsplit("/", 1)[-1] for n in officetext.pictures(data)]
   out = []
-  for n, slide in enumerate(pres.slides, start=1):
-    out.append(f"--- slide {n} ---")
-    for shape in slide.shapes:
+
+  def shapes(group: Any) -> None:
+    for shape in group:
+      if hasattr(shape, "shapes"):
+        shapes(shape.shapes)
       if shape.has_text_frame and shape.text_frame.text.strip():
         out.append(shape.text_frame.text.strip())
       if getattr(shape, "has_table", False) and shape.has_table:
         for row in shape.table.rows:
           out.append(" | ".join(c.text.strip() for c in row.cells))
+      for text in officetext.shape_extras(shape, shown):
+        out.append(text)
+
+  for n, slide in enumerate(pres.slides, start=1):
+    out.append(f"--- slide {n} ---")
+    if slide._element.get("show") == "0":  # pylint: disable=protected-access
+      out.append("[a hidden slide]")
+    shapes(slide.shapes)
     if slide.has_notes_slide:
-      notes = slide.notes_slide.notes_text_frame.text.strip()
-      if notes:
-        out.append(f"[notes] {notes}")
+      notes = slide.notes_slide.notes_text_frame
+      if notes is not None and notes.text.strip():
+        out.append(f"[notes] {notes.text.strip()}")
+    out += officetext.slide_comments(slide.part)
   return "\n".join(out) or "(empty presentation)"
 
 
@@ -283,33 +384,89 @@ def _mail_body(part: Any) -> str:
     return plain(raw)
 
 
-def eml_text(data: bytes) -> str:
+def html_text(html: str) -> str:
+  """The text of a web page or an HTML e-mail, with its tables as rows."""
+  html = re.sub(r"(?is)<!--.*?-->|<(script|style|head)\b.*?</\1\s*>", " ", html)
+  html = re.sub(r"\s+", " ", html)
+  html = re.sub(r"(?i)</t[dh]\s*>", " | ", html)
+  html = re.sub(r"(?i)<br\b[^>]*>|</(p|div|tr|li|h\d|table)\s*>", "\n", html)
+  html = html_escapes.unescape(re.sub(r"<[^>]+>", " ", html))
+  lines = [" ".join(line.split()).removesuffix(" |") for line in html.split("\n")]
+  return "\n".join(line for line in lines if line)
+
+
+def eml_text(data: bytes, only: str | None = None, max_rows: int = 400) -> str:
+  """An e-mail as text, with its attachments and the messages attached to it.
+
+  Args:
+    data: The message.
+    only: One attachment to show in full; default the start of each.
+    max_rows: For workbooks among the attachments.
+  """
   msg = email.message_from_bytes(data, policy=email.policy.default)
+  if only:
+    names = []
+    for part in msg.walk():
+      name = part.get_filename()
+      if name == only:
+        return to_text(only, part.get_payload(decode=True) or b"", max_rows=max_rows)
+      names += [name] if name else []
+    return f"the message has no attachment {only}; it has: {', '.join(names)}"
+  return _message(msg, max_rows)
+
+
+def _message(msg: Any, max_rows: int, depth: int = 0) -> str:
+  bodies, attached = [], []
+
+  def walk(part: Any, html: bool = True) -> None:
+    kind = part.get_content_type()
+    if kind == "message/rfc822" and part.is_multipart():
+      attached.append((None, part.get_payload(0)))
+    elif part.is_multipart():
+      options = part.get_payload()
+      # the same text twice: the plain one will do, if it says anything
+      if kind == "multipart/alternative" and any(
+          p.get_content_type() == "text/plain" and _mail_body(p).strip()
+          for p in options if not p.is_multipart()):
+        html = False
+      for p in options:
+        walk(p, html)
+    elif part.get_filename() or kind not in ("text/plain", "text/html"):
+      attached.append((part.get_filename() or f"({kind})",
+                       part.get_payload(decode=True) or b""))
+    elif kind == "text/plain":
+      bodies.append(_mail_body(part))
+    elif html:
+      bodies.append(html_text(_mail_body(part)))
+
+  walk(msg)
   out = [
       f"{h}: {msg[h]}"
       for h in ("From", "To", "Cc", "Date", "Subject")
       if msg[h]
   ]
-  attachments = []
-  body = None
-  for part in msg.walk():
-    if part.is_multipart():
+  body = "\n".join(b.strip() for b in bodies if b.strip())
+  out += ["", body or "(no text body)"]
+  files = [(n, d) for n, d in attached if n]
+  if files:
+    out.append("\n[attachments: " + "; ".join(
+        f"{n} ({len(d)} bytes)" for n, d in files) + "]")
+  for name, content in attached[:ZIP_MEMBERS]:
+    if name is None:
+      if depth < 5:
+        out += ["", "=== attached message ===", _message(content, max_rows, depth + 1)]
       continue
-    filename = part.get_filename()
-    if filename:
-      payload = part.get_payload(decode=True) or b""
-      attachments.append(f"{filename} ({len(payload)} bytes)")
-    elif body is None and part.get_content_type() in (
-        "text/plain",
-        "text/html",
-    ):
-      body = _mail_body(part)
-      if part.get_content_type() == "text/html":
-        body = re.sub(r"<[^>]+>", " ", body)
-  out.append("")
-  out.append((body or "").strip() or "(no text body)")
-  if attachments:
-    out.append("\n[attachments: " + "; ".join(attachments) + "]")
+    if ext(name) in (*IMAGE_EXT, ".zip", ".ifc") or name.startswith("("):
+      continue
+    try:
+      text = to_text(name, content, max_rows=max_rows)
+    except Exception as exc:  # pylint: disable=broad-exception-caught
+      text = f"(unreadable: {type(exc).__name__}: {exc})"
+    if len(text) > ZIP_MEMBER_CHARS:
+      text = text[:ZIP_MEMBER_CHARS] + (
+          f'\n[... {len(text) - ZIP_MEMBER_CHARS} more characters: read it with'
+          f' sheet="{name}"]')
+    out += ["", f"=== {name} ===", text]
   return "\n".join(out)
 
 
@@ -383,7 +540,7 @@ def to_text(
     data: The file's bytes.
     pages: For PDFs, which pages ("1-5,9"); default the first 40.
     sheet: For workbooks, one sheet's name; for drawings, one layer's name;
-      for archives, one file's name; default all.
+      for archives and e-mails, one file's name; default all.
     max_rows: For workbooks, rows shown per sheet; for drawings, per table.
     formulas: For workbooks, show formulas instead of saved values.
 
@@ -400,7 +557,7 @@ def to_text(
   if kind in (".pptx", ".pptm"):
     return pptx_text(data)
   if kind == ".eml":
-    return eml_text(data)
+    return eml_text(data, sheet, max_rows)
   if kind == ".dxf":
     return cadtools.dxf_text(data, sheet, max_rows)
   if kind == ".zip":
@@ -413,6 +570,8 @@ def to_text(
         " converting it in the container (e.g. soffice --headless --convert-to"
         " pdf) if a converter is installed"
     )
+  if kind == ".fcstd":
+    return cadtools.fcstd_text(data)
   if kind in (".tsv", ".csv") or kind in TEXT_EXT or b"\0" not in data[:8192]:
     text = plain(data)
     if kind == ".json":
@@ -461,7 +620,8 @@ def render(
   Args:
     name: File name (its extension and magic bytes pick the renderer).
     data: The file's bytes.
-    pages: For PDFs, which pages ("1-2"); default the first.
+    pages: For PDFs, which pages ("1-2"); default the first. For Office files,
+      which of the pictures in them.
     crop: Optional [x0, y0, x1, y1] fractions of the page to keep.
     max_images: The most images to return.
 
@@ -496,13 +656,30 @@ def render(
       return urls, note
     finally:
       pdf.close()
-  image = Image.open(io.BytesIO(data))
-  w, h = image.size
-  part = image.crop((int(x0 * w), int(y0 * h), int(x1 * w), int(y1 * h)))
-  return [_png_data_url(part)], (
-      f"image {w}x{h}"
-      + (f", cropped to {list(crop)}" if crop else "")
-  )
+
+  def cut(content: bytes) -> tuple[str, str]:
+    image = Image.open(io.BytesIO(content))
+    w, h = image.size
+    part = image.crop((int(x0 * w), int(y0 * h), int(x1 * w), int(y1 * h)))
+    return _png_data_url(part), f"{w}x{h}"
+
+  cropped = f", cropped to {list(crop)}" if crop else ""
+  if ext(name) in OFFICE_EXT:
+    names = officetext.pictures(data)
+    if not names:
+      raise ValueError("it holds no pictures; read it with read_document")
+    chosen = parse_pages(pages or "1", len(names), 1)[:max_images]
+    with zipfile.ZipFile(io.BytesIO(data)) as z:
+      made = [cut(z.read(names[i])) for i in chosen]
+    return [url for url, _ in made], (
+        f"of {len(names)} picture(s) in the file, "
+        + ", ".join(
+            f"{i + 1} ({posixpath.basename(names[i])}, {size})"
+            for i, (_, size) in zip(chosen, made))
+        + cropped
+    )
+  url, size = cut(data)
+  return [url], f"image {size}{cropped}"
 
 
 # --- writing Office files -----------------------------------------------------
