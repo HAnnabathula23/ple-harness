@@ -8,9 +8,7 @@ again. A wish in the minutes was never confirmed and must not be applied.
 
 from __future__ import annotations
 
-import ctypes
 import email.message
-import io
 import math
 import re
 
@@ -19,8 +17,8 @@ import openpyxl
 from openpyxl.comments import Comment
 
 from practice.files import (
-    book, formulas_in, json_of, mail, near, pdf, ready, rows_csv, table_of, text_of,
-    word, write_json)
+    book, formulas_in, json_of, mail, mark_pdf, near, pdf, ready, rows_csv, table_of,
+    text_of, word, write_json)
 
 INSTRUCTION = """You are the mechanical engineer of record for Building C of Harbor Point College. Work out the \
 outdoor air and the terminal boxes of air handler AHU-2 from the project documents in /app/project, as they stand today.
@@ -157,32 +155,6 @@ def answer(missed: tuple[str, ...] = ()) -> dict:
       "exhaust": exhaust, "by_people": by_people, "by_area": by_area, "needed": needed,
       "outdoor": up(max(needed, 1.1 * exhaust), 10),
       "fan": up(0.85 * sum(v["design"] for v in out.values()), 10)}
-
-
-def mark_pdf(path: str, over: str, nth: int, text: str, who: str) -> None:
-  """Strikes a word of a PDF out, with a comment, as a reviewer does."""
-  import pypdfium2  # noqa: PLC0415
-  import pypdfium2.raw as raw  # noqa: PLC0415
-  document = pypdfium2.PdfDocument(path)
-  page = document[0]
-  words = page.get_textpage()
-  search = words.search(over, match_whole_word=True)
-  index, count = [search.get_next() for _ in range(nth)][-1]
-  boxes = [words.get_charbox(n) for n in range(index, index + count)]
-  left, low, right, high = (f(b[n] for b in boxes) for n, f in enumerate((min, min, max, max)))
-  annot = raw.FPDFPage_CreateAnnot(page.raw, raw.FPDF_ANNOT_STRIKEOUT)
-  raw.FPDFAnnot_SetRect(annot, raw.FS_RECTF(left, high, right, low))
-  raw.FPDFAnnot_AppendAttachmentPoints(
-      annot, raw.FS_QUADPOINTSF(left, high, right, high, left, low, right, low))
-  for key, value in ((b"Contents", text), (b"T", who), (b"M", "D:20260330091500Z")):
-    data = ctypes.create_string_buffer((value + "\0").encode("utf-16-le"))
-    raw.FPDFAnnot_SetStringValue(annot, key, ctypes.cast(data, ctypes.POINTER(raw.FPDF_WCHAR)))
-  raw.FPDFPage_CloseAnnot(annot)
-  out = io.BytesIO()
-  document.save(out)
-  document.close()
-  with open(path, "wb") as f:
-    f.write(out.getvalue())
 
 
 def box_table(values: dict[int, tuple[int, int]]) -> list[list[object]]:

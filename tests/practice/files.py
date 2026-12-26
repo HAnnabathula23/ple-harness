@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import csv
+import ctypes
 import email.message
+import io
 import json
 import os
 import re
 import sys
+import threading
 import zipfile
 from typing import Any
 
@@ -17,6 +20,10 @@ import openpyxl
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, ROOT)
 import engtools  # noqa: E402
+
+# the PDF library crashes the whole process if two threads use it at once, and
+# run_practice.py plays several tasks side by side
+ONE_AT_A_TIME = threading.Lock()
 
 
 def ready(path: str) -> str:
@@ -44,6 +51,37 @@ def pdf(path: str, title: str, blocks: list[Any]) -> None:
           ("BACKGROUND", (0, 0), (-1, 0), colors.lightgrey)]))
       out += [grid, Spacer(1, 8)]
   SimpleDocTemplate(ready(path), pagesize=pagesizes.A4, title=title).build(out)
+
+
+def mark_pdf(path: str, over: str, nth: int, text: str, who: str) -> None:
+  """Strikes a word of a PDF out, with a comment, as a reviewer does."""
+  with ONE_AT_A_TIME:
+    _mark_pdf(path, over, nth, text, who)
+
+
+def _mark_pdf(path: str, over: str, nth: int, text: str, who: str) -> None:
+  import pypdfium2  # noqa: PLC0415
+  import pypdfium2.raw as raw  # noqa: PLC0415
+  document = pypdfium2.PdfDocument(path)
+  page = document[0]
+  words = page.get_textpage()
+  search = words.search(over, match_whole_word=True)
+  index, count = [search.get_next() for _ in range(nth)][-1]
+  boxes = [words.get_charbox(n) for n in range(index, index + count)]
+  left, low, right, high = (f(b[n] for b in boxes) for n, f in enumerate((min, min, max, max)))
+  annot = raw.FPDFPage_CreateAnnot(page.raw, raw.FPDF_ANNOT_STRIKEOUT)
+  raw.FPDFAnnot_SetRect(annot, raw.FS_RECTF(left, high, right, low))
+  raw.FPDFAnnot_AppendAttachmentPoints(
+      annot, raw.FS_QUADPOINTSF(left, high, right, high, left, low, right, low))
+  for key, value in ((b"Contents", text), (b"T", who), (b"M", "D:20260330091500Z")):
+    data = ctypes.create_string_buffer((value + "\0").encode("utf-16-le"))
+    raw.FPDFAnnot_SetStringValue(annot, key, ctypes.cast(data, ctypes.POINTER(raw.FPDF_WCHAR)))
+  raw.FPDFPage_CloseAnnot(annot)
+  out = io.BytesIO()
+  document.save(out)
+  document.close()
+  with open(path, "wb") as f:
+    f.write(out.getvalue())
 
 
 def word(path: str, title: str, blocks: list[Any]) -> None:
@@ -116,7 +154,7 @@ def mail(path: str, sender: str, to: str, date: str, subject: str, text: str) ->
 def text_of(path: str) -> str:
   """The text of a delivered file, or "" if it is missing or does not open."""
   try:
-    with open(path, "rb") as f:
+    with open(path, "rb") as f, ONE_AT_A_TIME:
       return engtools.to_text(path, f.read())
   except Exception:  # pylint: disable=broad-exception-caught
     return ""

@@ -117,6 +117,7 @@ jobs:
           PARALLEL: ${{ inputs.parallel }}
           LIMIT: ${{ inputs.limit }}
         run: |
+          set -o pipefail
           script=run_practice
           if [ "$MODE" = audit ]; then script=run_audits; fi
           ../venv/bin/python tests/$script.py --models "$MODEL" \
