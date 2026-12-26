@@ -256,6 +256,48 @@ def test_coverage_and_token_cap():
   assert agent.over_budget()
 
 
+def test_absent_names():
+  async def run():
+    out = "/app/output/submission.zip"
+    session = FakeSession({out: archive(deck__calc_dot_xlsx=b"x")})
+    session.instruction = (
+        "Deliver `output/submission.zip` with Calc.xlsx, s-101.dxf and one"
+        " *.csv per floor. The loads are in files/spec.pdf (v1.2, see"
+        " https://example.com/).")
+    agent = harness.Agent(session)
+    agent.inventory = [(9, "/app/files/spec.pdf")]
+    await agent.check_outputs([out])
+    assert agent.absent([out]) == "s-101.dxf", agent.absent([out])
+  asyncio.run(run())
+
+
+def test_audit_guard():
+  """The script that undoes the auditor's changes, in a real shell."""
+  with tempfile.TemporaryDirectory() as d:
+    harness.AUDIT_KEEP, harness.AUDIT_DIR = d + "/keep", d + "/audit"
+    names = ["a.txt", "b 'quoted'.txt", "gone.txt", "same.txt"]
+    files = [os.path.join(d, n) for n in names]
+    for f in files:
+      with open(f, "w", encoding="utf-8") as h:
+        h.write("good " + os.path.basename(f))
+    sh = lambda text: subprocess.run(
+        ["bash", "-c", text], capture_output=True, text=True, check=True).stdout
+    sh(harness.Agent.guard(files + [d + "/never.txt"], True))
+    with open(files[0], "w", encoding="utf-8") as h:
+      h.write("changed")
+    with open(files[1], "a", encoding="utf-8") as h:
+      h.write("!")
+    os.remove(files[2])
+    undone = sh(harness.Agent.guard(files + [d + "/never.txt"], False))
+    assert undone.splitlines() == files[:3], undone
+    for f in files:
+      with open(f, encoding="utf-8") as h:
+        assert h.read() == "good " + os.path.basename(f)
+    assert not os.path.exists(d + "/keep")
+    assert sh(harness.Agent.guard([], True) + "\n"
+              + harness.Agent.guard([], False)) == ""
+
+
 if __name__ == "__main__":
   for name, fn in list(globals().items()):
     if name.startswith("test_"):

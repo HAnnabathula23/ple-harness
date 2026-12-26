@@ -295,6 +295,16 @@ def check_file(
   return broken, notes
 
 
+def zip_names(data: bytes) -> set[str]:
+  """Returns the names, in lower case, of the files in an archive."""
+  with zipfile.ZipFile(io.BytesIO(data)) as z:
+    return {
+        posixpath.basename(i.filename).lower()
+        for i in z.infolist()
+        if not i.is_dir()
+    }
+
+
 def zip_drift(path: str, data: bytes, crcs: dict[str, int]) -> list[str]:
   """Finds archive entries that differ from the file on disk.
 

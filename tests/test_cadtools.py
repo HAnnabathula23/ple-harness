@@ -265,13 +265,20 @@ def test_agent_reads_cad_and_archives():
     # the reviewer sees each file once, the archive's own files included
     asked = []
 
-    async def audit(messages):
+    async def audit(messages, code):
+      assert not code, "no shell for the auditor when the copies failed"
       asked.append(messages[1]["content"])
       return "fine"
 
     agent.audit = audit
-    await agent.review([memo, zipped], "Done.")
+    scratch = [f"/app/output/a{n}.txt" for n in range(20)]
+    session.files.update({f: b"scratch" for f in scratch})
+    agent.named = [memo]
+    await agent.review(scratch + [memo, zipped], "Done.")
     assert asked[0].count("Pressure 120 kPa.") == 1 and "F1,3.3" in asked[0]
+    assert "memo.md (17 bytes), same as the file on disk" in asked[0]
+    order = [asked[0].index(f'path="{p}"') for p in (zipped, memo, scratch[0])]
+    assert order == sorted(order), "archives, then the named files"
     # one bad file inside sends the agent back, but the archive stays
     broken, _ = await agent.check_outputs([zipped])
     assert "its r.json does not open" in broken[zipped][0]

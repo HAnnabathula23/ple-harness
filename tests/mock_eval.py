@@ -108,13 +108,21 @@ def script(req: dict) -> tuple[str, list[dict]]:
   messages = req["messages"]
   if "independent checking engineer" in messages[0]["content"]:
     names = {t["function"]["name"] for t in req["tools"]}
-    assert names == {"read_file", "read_document", "search_documents"}, names
+    assert names == {"read_file", "read_document", "search_documents",
+                     "bash"}, names
     if messages[-1]["role"] == "user":
+      # it may calculate, and what it does to the deliverables is undone
       return "", [call("search_documents", query="allowable"),
-                  call("bash", command="touch /app/output/audit-was-here")]
-    tail = json.dumps(messages[-2:])
+                  call("write_file", path="/app/output/x.txt", content="x"),
+                  call("bash", command=(
+                      "pwd; echo $((6*7)) > mine.txt; cat mine.txt;"
+                      " echo tampered > /app/output/memo.docx;"
+                      " rm /app/output/result.json;"
+                      " echo left > /app/output/audit-was-here"))]
+    tail = json.dumps(messages[-3:])
     assert "addendum.txt: Addendum 1 supersedes" in tail, tail[:800]
-    assert "there is no tool named bash" in tail, tail[:800]
+    assert "there is no tool named write_file" in tail, tail[:800]
+    assert "/tmp/audit\\n42" in tail, tail[:1200]
     return "1. The memo gives no basis for the 1.0 in allowable settlement.", []
   if req.get("tool_choice") == "none":
     return "Final summary (forced).", []
@@ -150,6 +158,8 @@ def script(req: dict) -> tuple[str, list[dict]]:
     assert "check your work" in text, "verification prompt expected"
     assert "changed /app/output/memo.docx" in text, text[:2000]
     assert "allowable settlement" in text, "reviewer findings expected"
+    assert "/app/output/audit-was-here" in text, "the auditor's file is listed"
+    assert "produced archive has" in text and "): r.csv\\n" in text, text[:3000]
     assert "BROKEN /app/output/result.json" in text, "file check expected"
     assert "- /app/files/addendum.txt" in text, "coverage expected"
     assert "- /app/files/plan.pdf" not in text, "plan.pdf was opened"
@@ -410,7 +420,7 @@ def main() -> int:
     instruction = ("Verify the settlement of footing F1 using"
                    " /app/files/plan.pdf and write the memo to"
                    " /app/output/memo.docx and the value to"
-                   " /app/output/result.json.")
+                   " /app/output/result.json. Do not write r.csv.")
   started = time.time()
   try:
     # a slow live model needs time for its verification round too
@@ -464,10 +474,14 @@ def main() -> int:
         "memo.docx written": os.path.getsize(
             local("/app/output/memo.docx")) > 0,
         "auditor answered after one search": "audit: 2 turn(s)" in log,
-        "auditor could not run commands": not os.path.exists(
-            local("/app/output/audit-was-here")),
-        "one verification round, both files seen as changed": any(
-            "verification round 1: 2 changed files, file problems, with review"
+        "the auditor's changes to the deliverables were undone": (
+            "undid the auditor's changes to: /app/output/memo.docx,"
+            " /app/output/result.json" in log
+            and b"tampered" not in open(local("/app/output/memo.docx"),
+                                        "rb").read()
+            and not os.path.exists(local("/tmp/.harness_audit"))),
+        "one verification round, all three files seen as changed": any(
+            "verification round 1: 3 changed files, file problems, with review"
             in line for line in log),
         "file gate sent the agent back once": sum(
             line.startswith("file gate:") for line in log) == 1,

@@ -68,6 +68,7 @@ import tempfile
 import time
 import types
 from typing import Any
+import zipfile
 
 import cadtools
 import checks
@@ -100,6 +101,11 @@ MAX_TURNS = int(os.environ.get("MAX_TURNS", "0") or 0)
 # cached input counts is not documented, so it is counted here.
 TASK_TOKEN_CAP = int(os.environ.get("TASK_TOKEN_CAP", "92000000") or 0)
 AUDIT_TURNS = int(os.environ.get("AUDIT_TURNS", "12") or 0)
+# whether the auditor may run code. It works in AUDIT_DIR; the produced files
+# are copied to AUDIT_KEEP first and put back if it changes them.
+AUDIT_BASH = _flag("AUDIT_BASH", True)
+AUDIT_DIR = "/tmp/audit"
+AUDIT_KEEP = "/tmp/.harness_audit"
 FILE_CHECKS = _flag("FILE_CHECKS", True)
 SWEEP = DOC_TOOLS and PROBE and _flag("SWEEP", True)
 # turns allowed to finalize after a soft budget runs out
@@ -309,7 +315,8 @@ open a work package or file a record, do it with the task's own tools: a file de
 6. Keep the project clean. Put scratch scripts and intermediate files in /tmp/work, not in the project folders: \
 whatever you leave in the project and output folders is handed to the reviewer.
 7. Verify before you finish: reopen every deliverable, check it against your checklist, recompute the key numbers \
-a second way, and fix what is wrong.
+a second way, and fix what is wrong. If the task says how the result is checked (a test, a program that is run, a time \
+limit, a format), check it that way yourself.
 
 You have about {minutes} minutes in total; the time left is shown after the results of your tools. Do not stop \
 early: a complete, checked deliverable is worth much more than a fast one.
@@ -360,6 +367,11 @@ The harness opened the produced files itself and found:
 {problems}
 """
 
+ABSENT_NOTE = """
+File names in the task statement that no produced file and no file inside a produced archive has (skip any that is only \
+an example or an input): {names}
+"""
+
 COVERAGE_NOTE = """
 Never opened by name during this task (open the ones that could change a requirement or a result; ignore the rest):
 {items}
@@ -394,11 +406,11 @@ words."""
 
 AUDITOR_SYSTEM = """You are the independent checking engineer for a project deliverable. A colleague did the task \
 below. You see the task statement, the text of their files and their summary, and you can open and search the \
-project's documents (read only). Do not trust the summary. Work from the requirements to the files:
+project's documents{code}. Do not trust the summary. Work from the requirements to the files:
 1. List what the task and the governing documents require of each deliverable: contents, format, limits, the \
 objective. Search for changes (addenda, revisions, supersessions, e-mails) and use the governing value.
-2. Check the files against that list. Recompute the few numbers the conclusion rests on from the source values, and \
-check that every load, factor and allowance the documents give for them was used, not just listed.
+2. Check the files against that list. Recompute the numbers the conclusion rests on from the source values{own}, and \
+check that every load, factor and allowance the documents give for them was used, not just listed.{test}
 You have few turns, so ask for several documents or searches at once, and only what you need.
 
 Then answer without calling a tool. List concrete defects only, the most serious first: a broken hard limit, a \
@@ -407,6 +419,16 @@ that contradict each other. For each give the file, what is wrong, the correct v
 page that shows it. Say "unsure" where you could not confirm something. You cannot see work done inside the task's own \
 applications, so do not report it as missing. No praise. If nothing is wrong, answer "No defects found." Stay under \
 500 words."""
+
+# what the auditor's prompt says when it may run code, else nothing
+AUDIT_CODE = {
+    "code": ", and run code in the project's container",
+    "own": " with your own code, before you compare them with theirs",
+    "test": (
+        " Then run one script on the delivered files themselves that tests every"
+        " hard limit and every required item."
+    ),
+}
 
 DELIVERABLE_NUDGE = (
     "[harness] {gone}{missing} A missing deliverable scores nothing, while a"
@@ -668,6 +690,16 @@ DOC_TOOL_DEFS = [
         text={"type": "string"},
     ),
 ]
+AUDIT_BASH_TOOL = tool(
+    "bash",
+    f"Run a command in the project's container, starting in {AUDIT_DIR}: python3"
+    " to recompute numbers, or a script that tests the delivered files against"
+    f" the limits. Write only under {AUDIT_DIR}; changes to the delivered files"
+    " are undone.",
+    ["command"],
+    command={"type": "string"},
+    timeout_sec={"type": "integer", "description": "Default 120."},
+)
 SEARCH_TOOL = tool(
     "search_documents",
     "Search the text of all the project's documents at once (PDF, Word, Excel,"
@@ -717,6 +749,15 @@ OUTPUT_RE = re.compile(
 )
 
 
+# and any file name with one of the usual types
+NAME_RE = re.compile(
+    r"(?<![\w./*-])((?:[\w.-]+/|/)*[\w-][\w.-]*\.(?:xlsx|xlsm|csv|tsv|dxf|dwg"
+    r"|ifc|pdf|docx|pptx|md|txt|html|json|xml|ya?ml|py|zip|png|svg|eml|msg))"
+    r"(?![\w-])",
+    re.I,
+)
+
+
 def retry_after(error: BaseException) -> float:
   """Returns the seconds a failed response's Retry-After header asks for, or 0.
 
@@ -747,6 +788,12 @@ def named_paths(instruction: str) -> list[str]:
     if p.count("/") >= 2 and p not in out:
       out.append(p)
   return out[:40]
+
+
+def named_files(instruction: str) -> list[str]:
+  """Returns the names of all files that a task statement mentions."""
+  names = (posixpath.basename(m) for m in NAME_RE.findall(instruction))
+  return list(dict.fromkeys(names))[:100]
 
 
 def named_outputs(instruction: str) -> list[str]:
@@ -784,6 +831,9 @@ async def run_python(
     proc = await asyncio.create_subprocess_exec(
         sys.executable, *args,
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        # numpy would reserve memory for a thread per CPU of the host, which can
+        # exceed the limit these processes set themselves
+        env={**os.environ, "OPENBLAS_NUM_THREADS": "1", "OMP_NUM_THREADS": "1"},
     )
   except OSError as exc:
     return None, b"", str(exc).encode()
@@ -1419,6 +1469,8 @@ class Agent:
     self.not_indexed: list[str] = []
     self.gated = False  # whether the file gate has been used
     self.kept: dict[str, str] = {}  # deliverable: its last good copy
+    self.packed: set[str] = set()  # names of the files in produced archives
+    self.audit_ran_code = False
     self.vision_off = False  # set when the endpoint refuses images
     if DOC_TOOLS:
       self.tools += DOC_TOOL_DEFS + ([VIEW_TOOL] if VISION else [])
@@ -1740,9 +1792,12 @@ done | sort -u | head -n 300
       if broken or notes:
         found = CHECKS_NOTE.format(problems=self.listed(broken, notes))
     missed = self.coverage(files)
+    absent = self.absent(files) if FILE_CHECKS else ""
     review = ""
     if REVIEWER and self.verified == 1:
       text = await self.review(files, summary)
+      if self.audit_ran_code:  # it may have left files of its own
+        named, files = await self.inspect_outputs()
       if text:
         review = REVIEW_NOTE.format(
             review=text,
@@ -1765,10 +1820,20 @@ done | sort -u | head -n 300
         total=VERIFY_ROUNDS,
         paths=named,
         changed=changed,
-        checks=found,
+        checks=found + (ABSENT_NOTE.format(names=absent) if absent else ""),
         coverage=COVERAGE_NOTE.format(items=missed) if missed else "",
         review=review,
         instruction=self.session.instruction,
+    )
+
+  def absent(self, files: list[str]) -> str:
+    """Lists file names in the task statement that nothing produced has."""
+    have = {posixpath.basename(p).lower() for _, p in self.inventory}
+    have |= {posixpath.basename(p).lower() for p in files} | self.packed
+    return ", ".join(
+        name
+        for name in named_files(self.session.instruction)
+        if name.lower() not in have
     )
 
   async def review(self, files: list[str], summary: str) -> str:
@@ -1782,29 +1847,24 @@ done | sort -u | head -n 300
       The reviewer's findings, or "" if the call failed.
     """
     budget, parts = REVIEW_CHARS, []
-    shown: set[int] = set()  # CRC-32 of what the reviewer has seen
-    # an archive last, for the files in it that are not on disk as well
-    for path in sorted(files, key=lambda f: engtools.ext(f) == ".zip")[:12]:
-      if budget <= 0 or path.startswith("/tmp/"):
-        continue
-      try:
-        data = await self.fetch(path, cache=False)
-        text = await (
-            convert(engtools.zip_text, data, None, 400, shown)
-            if engtools.ext(path) == ".zip"
-            else self.to_text(path, data, {})
-        )
-        shown.add(checks.crc(data))
-      except (taskbridge.TaskError, ValueError, RuntimeError) as exc:
-        text = f"(unreadable: {exc})"
+    for path, text in await self.produced(files):
+      if budget <= 0:
+        break
       text = text[: min(15_000, budget)]
       budget -= len(text)
       parts.append(f'<file path="{path}">\n{text}\n</file>')
     audit = AUDIT_TURNS > 0 and DOC_TOOLS
+    code = audit and AUDIT_BASH and await self.guarded(files, True)
     messages = [
         {
             "role": "system",
-            "content": AUDITOR_SYSTEM if audit else REVIEWER_SYSTEM,
+            "content": (
+                AUDITOR_SYSTEM.format(
+                    **(AUDIT_CODE if code else dict.fromkeys(AUDIT_CODE, ""))
+                )
+                if audit
+                else REVIEWER_SYSTEM
+            ),
         },
         {
             "role": "user",
@@ -1823,7 +1883,11 @@ done | sort -u | head -n 300
         },
     ]
     if audit:
-      return await self.audit(messages)
+      try:
+        return await self.audit(messages, code)
+      finally:
+        if self.audit_ran_code:
+          await self.guarded(files, False)
     try:
       reply = await self.stream(messages, "none", self.finish_margin, tools=[])
     except (openai.OpenAIError, asyncio.TimeoutError) as exc:
@@ -1832,11 +1896,95 @@ done | sort -u | head -n 300
     await self.report(reply)
     return visible(reply.text)
 
-  async def audit(self, messages: list[dict[str, Any]]) -> str:
-    """Runs the reviewer as a short conversation with read-only tools.
+  @staticmethod
+  def guard(files: list[str], save: bool) -> str:
+    """Builds the script that copies `files` aside, or puts them back.
+
+    Args:
+      files: Files changed during the task.
+      save: Whether to save them. If not, those that differ from their copy, or
+        are gone, are restored and printed.
+
+    Returns:
+      The script.
+    """
+    each = f"n=0; for p in {' '.join(map(shlex.quote, files[:300]))}; do"
+    if save:
+      return (
+          f"rm -rf {AUDIT_KEEP}; mkdir -p {AUDIT_KEEP} {AUDIT_DIR}; {each}"
+          f' [ -f "$p" ] && [ "$(wc -c < "$p")" -le {CHECK_FILE_BYTES} ] &&'
+          f' cp -p "$p" {AUDIT_KEEP}/$n; n=$((n+1)); done; true'
+      )
+    return (
+        f"{each} c={AUDIT_KEEP}/$n; n=$((n+1)); [ -f $c ] || continue;"
+        ' [ "$(cksum 2>/dev/null < "$p")" = "$(cksum < $c)" ] ||'
+        ' { cp -p $c "$p" && echo "$p"; }; done;'
+        f" rm -rf {AUDIT_KEEP}"
+    )
+
+  async def guarded(self, files: list[str], save: bool) -> bool:
+    """Runs that script. Without copies the auditor gets no shell.
+
+    Args:
+      files: Files changed during the task.
+      save: Whether to save them or to put them back.
+
+    Returns:
+      Whether it worked.
+    """
+    try:
+      result = await self.session.exec(self.guard(files, save), 120)
+    except taskbridge.TaskError as exc:
+      await self.session.log(f"copies for the audit failed: {exc}")
+      return False
+    undone = (result.get("output") or "").strip()
+    if undone and not save:
+      await self.session.log(
+          "undid the auditor's changes to: "
+          + ", ".join(undone.split("\n"))[:500]
+      )
+    return result.get("exit_code") == 0
+
+  async def produced(self, files: list[str]) -> list[tuple[str, str]]:
+    """Reads the produced files for the reviewer.
+
+    Args:
+      files: Files changed during the task.
+
+    Returns:
+      (path, text) of up to 12 files: archives first, since they are what gets
+      delivered, then the files the task names. What an archive holds in the
+      same form as a file on disk is shown once, as that file.
+    """
+    files = [f for f in files if not f.startswith("/tmp/")]
+    archives = [f for f in files if engtools.ext(f) == ".zip"][:3]
+    loose = [f for f in files if engtools.ext(f) != ".zip"]
+    loose.sort(key=lambda f: f not in self.named)
+    seen: set[int] = set()  # CRC-32 of the loose files
+    first, rest = [], []
+    for path in loose[: 12 - len(archives)] + archives:
+      try:
+        data = await self.fetch(path, cache=False)
+        if path in archives:
+          text = await convert(engtools.zip_text, data, None, 400, seen)
+        else:
+          text = await self.to_text(path, data, {})
+          seen.add(checks.crc(data))
+      except (taskbridge.TaskError, ValueError, RuntimeError) as exc:
+        text = f"(unreadable: {exc})"
+      (first if path in archives else rest).append((path, text))
+    return first + rest
+
+  async def audit(
+      self, messages: list[dict[str, Any]], code: bool = False
+  ) -> str:
+    """Runs the reviewer as a short conversation with tools of its own.
+
+    It reads the project's documents, and may run code in a scratch folder.
 
     Args:
       messages: Its system prompt and first message.
+      code: Whether it may run code.
 
     Returns:
       Its findings, or "" if it did not get to an answer.
@@ -1846,7 +1994,7 @@ done | sort -u | head -n 300
         for t in self.tools
         if t["function"]["name"]
         in ("read_document", "search_documents", "read_file")
-    ]
+    ] + ([AUDIT_BASH_TOOL] if code else [])
     names = {t["function"]["name"] for t in tools}
     # leave the agent time to act on the findings
     reserve = self.finish_margin + VERIFY_MIN_SEC / 2
@@ -1889,6 +2037,15 @@ done | sort -u | head -n 300
         elif call["name"] not in names:
           result = f"error: there is no tool named {call['name']}"
         else:
+          if call["name"] == "bash":
+            self.audit_ran_code = True
+            args = {
+                **args,
+                "command": (
+                    f"mkdir -p {AUDIT_DIR} && cd {AUDIT_DIR} || exit 1\n"
+                    + str(args.get("command", ""))
+                ),
+            }
           result = await self.run_tool(call["name"], args, audit=True)
         result = clip(result, max(1000, AUDIT_CHARS - seen))
         seen += len(result)
@@ -1925,7 +2082,11 @@ done | sort -u | head -n 300
     archives: dict[str, bytes] = {}
     good: list[str] = []
     end = time.monotonic() + CHECK_SEC
-    for path in [f for f in files if not f.startswith("/tmp/")][:CHECK_FILES]:
+    self.packed = set()
+    files = [f for f in files if not f.startswith("/tmp/")]
+    # what gets delivered first
+    files.sort(key=lambda f: f not in self.named and engtools.ext(f) != ".zip")
+    for path in files[:CHECK_FILES]:
       if time.monotonic() > end:
         break
       try:
@@ -1936,8 +2097,12 @@ done | sort -u | head -n 300
       if len(data) > CHECK_FILE_BYTES:
         continue
       bad, more = await convert(checks.check_file, path, data)
-      if engtools.ext(path) == ".zip" and not bad:
-        archives[path] = data
+      if engtools.ext(path) == ".zip":
+        try:  # one bad file inside does not hide the others
+          self.packed |= checks.zip_names(data)
+          archives[path] = data
+        except zipfile.BadZipFile:
+          pass
       elif engtools.ext(path) == ".ifc" and not bad:
         more = more + await self.check_ifc(data)
       if bad:

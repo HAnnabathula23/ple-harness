@@ -307,7 +307,7 @@ def zip_text(
     data: The archive's bytes.
     only: One file of the archive to show in full; default the start of each.
     max_rows: For workbooks and drawings inside it.
-    skip: CRC-32 of files whose content the reader has already.
+    skip: CRC-32 of files on disk, which the reader gets separately.
 
   Returns:
     The list of files, then their texts.
@@ -320,7 +320,9 @@ def zip_text(
         names = ", ".join(z.namelist()[:100])
         return f"the archive has no file {only}; it holds: {names}"
     out = [f"[zip archive, {len(files)} files]"] + [
-        f"{i.filename} ({i.file_size} bytes)" for i in files[:300]
+        f"{i.filename} ({i.file_size} bytes)"
+        + (", same as the file on disk" if i.CRC in skip else "")
+        for i in files[:300]
     ]
     for i in files[:ZIP_MEMBERS]:
       kind = ext(i.filename)
