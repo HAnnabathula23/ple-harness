@@ -41,7 +41,7 @@ jobs:
           uv pip install -q --python-version 3.12 --no-deps --target extra \
             reportlab charset-normalizer
           failed=""
-          for test in test_engtools test_cadtools test_checks test_context test_safety mock_eval; do
+          for test in test_engtools test_cadtools test_checks test_context test_safety test_apps mock_eval; do
             echo "::group::$test"
             started=$(date +%s)
             docker run --rm --user 1000:1000 --read-only \

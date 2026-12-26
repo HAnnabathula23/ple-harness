@@ -19,21 +19,26 @@ Every addition has a switch under `env:` in `submission.yaml`, so each can be ab
 | `REVIEWER`, `AUDIT_TURNS`, `AUDIT_BASH` | `1`, `16`, `1` | In the first verification round, an auditor with a fresh context sees only the task and the produced files. For up to `AUDIT_TURNS` turns it can open the project files itself and run its own check calculations in a scratch folder, then it lists defects. The produced files are copied first, and whatever it changes in them is undone | Self-confirmation bias, arithmetic nobody checked twice |
 | `FILE_CHECKS` | `1` | Opens every deliverable the way a reader would (JSON, Python, Office, PDF, images, XML, IFC, DXF, and the files inside a ZIP), and flags leftover placeholders, formula cells with no saved value, and file names in the task statement that nothing delivered has. For IFC models it also looks for building services that cut through other elements. The agent is sent back once if a file is broken or nothing was written, and a file that ends up broken is replaced by its last good version | Files a grader cannot open; hard clashes |
 | `SWEEP` | `1` | Indexes the project documents by page or sheet for `search_documents`, and lists passages with superseding language (addendum, revised, in lieu of) in the first prompt | Using a superseded clause or value |
+| `APP_SURVEY` | `1` | For tasks with their own applications (MCP servers). Before the first model call, the tools that only list are asked what the applications hold (wiki pages, work packages, e-mails), each record's full text goes to a file and into `search_documents` and `SWEEP`, and the lists go into the first prompt. No application is known by name; the tools are chosen by their definitions. Calls that change something are logged for the verification round and the auditor | Requirements that stand in a wiki page or a ticket but in no file; actions reported but never done |
+| `DRAFT_AT` | `0.4` | If no deliverable exists after this share of the time (or tokens), the agent writes down what it knows. A new conversation then starts with the task, those notes and one order: write every file now. The order is repeated every four turns until a file exists. `0` turns it off | Investigating until the time is up. Reminders alone were ignored up to five times per task |
 | `TASK_TOKEN_CAP` | `92000000` | Finishes the task before the competition's limit of 100M tokens per task | A run cut off by the limit |
 | `COMPACT_AT_TOKENS`, `COMPACT_TO` | `200000`, `0.5` | Trims the conversation later than the sample's 150,000 tokens, and in one deep cut, to half of that size, instead of a little every turn. After a cut the endpoint has to read everything behind it again, uncached | Details lost in summaries; time and money lost on re-reading |
+| `TOOL_RESULT_CHARS` | `30000` | The most characters shown of one tool result. Dev runs use 12,000, because their model needs minutes to read more | Time and tokens lost on long outputs |
 | `TOKEN_BUDGET`, `MAX_TURNS` | `0` (no limit) | Soft budgets, after which the model has 12 turns to finalize | Data for score-vs-cost curves |
 | `TIME_LIMIT_SEC` | `0` (the task's limit) | Caps the task's time limit, for dev runs on machines that stop jobs sooner (GitHub Actions: 6 hours) | A killed job leaving no deliverable |
 | `RETRY_PATIENCE_SEC` | unset | After the five standard retries, keep retrying rate limits, overloads and dropped connections every 120 s, or after the server's `Retry-After` if that is longer. Unset: 30 minutes of waiting before the model's first answer (the evaluator then runs the task again), and until the task's time ends after it. If the endpoint refuses the conversation itself, or keeps failing on it for ten minutes while it still answers a short question, the agent goes on in a new conversation with its notes, the file list and the last steps, at most twice. The reviewer's and the note-taking calls are repeated for up to 30 minutes | A busy gateway or one bad request ending a task with no deliverable |
 
 Two smaller additions have no switch. `@file_base64:/path` and `@file_text:/path` in an MCP tool argument are replaced by that file's content, so the model does not have to type a file out. The verification round also lists project files and MCP servers that were never used.
 
-The harness also watches the clock. If no deliverable exists after 40 or 80 turns, or after 35, 60 or 80% of the time, it tells the agent to write a complete first version now and improve it later. At 87% it tells the agent to finish.
+The harness also watches the clock. If no deliverable exists after 40 or 80 turns, or after 24, 60 or 80% of the time, it tells the agent to write a complete first version now and improve it later. At 87% (`LAST_CALL`) it tells the agent to finish. Every tool result ends with the minutes left and, once fewer than 100 steps fit into them, about how many do.
 
 Everything else comes unchanged from `custom-openai`: streaming, MCP tool discovery, deadline handling.
 
 None of these switches has been measured on its own yet. The reasons for them are below.
 
 The first four dev runs did change the harness. All four scored 0 (Qwen4-35B-A3B on a 4-CPU runner, 4 hours each, commit `30da8f7`), because none had written a file when time ran out. At a 44,000-token threshold the old trimming cut one or two results per turn, so the server read the conversation again on almost every turn: that took 48 to 75% of the time. The deep cuts, the clock and the DXF and IFC tables come from those runs.
+
+The next four (commit `2b4d9d9`, 5.3 hours each, same tasks and model) scored 0 again, for another reason. The re-reading was gone, but the model investigated until its time was up. It spent hours on its own parser for an IFC model that `read_document` lists in one call, or on one solver that did not work, and ignored three to five reminders per task to write a first version. `DRAFT_AT`, the step count, and a hint that names `read_document` when a command opens a drawing or a model come from these runs.
 
 ## Where the ideas come from
 
@@ -53,12 +58,14 @@ The first four dev runs did change the harness. All four scored 0 (Qwen4-35B-A3B
 | `harness.py` | Agent loop, tools, probe, verification, budgets |
 | `checks.py` | File checks, document index and the IFC clash check (ifcopenshell) |
 | `engtools.py` | Document conversion, page rendering and Office writers (pypdfium2, python-docx, openpyxl, python-pptx, Pillow) |
+| `apps.py` | Picks the tools that list and read what a task's applications hold, and turns their answers into text |
 | `cadtools.py` | Tables made of DXF drawings (ezdxf) and IFC models (ifcopenshell) |
 | `reader.py` | Runs the document libraries in a process of their own, so a damaged or enormous file costs one tool call and not the task |
 | `taskbridge.py` | The kit's serve-protocol implementation (unchanged) |
 | `tests/test_engtools.py`, `tests/test_cadtools.py`, `tests/test_checks.py` | Tests for the document tools, the tables of drawings and models, and the file checks |
 | `tests/test_context.py` | Tests how the conversation is trimmed, counting what a prompt cache would have to read again, and what the agent is told as time runs out |
 | `tests/test_safety.py` | Tests that an error in any of the harness's own steps, a full disk, an endless search, a file that hangs or crashes its reader, or an overfull auditor neither ends a task nor loses its files |
+| `tests/test_apps.py` | Tests with a made-up set of applications: late starts, restarts, images and long answers, and the survey of what they hold |
 | `.github/workflows/tests.yml` | Runs all of these inside the image the kit builds, with the serve container's limits |
 | `ci/serve_model.sh` | Serves an open-weight model (Qwen4-35B-A3B or Gemma 4 26B, both Apache-2.0) with llama.cpp on the same machine |
 | `.github/workflows/model-test.yml` | Checks that a GitHub runner can serve that model and that the harness works with it, on a small made-up task |
@@ -69,7 +76,7 @@ The first four dev runs did change the harness. All four scored 0 (Qwen4-35B-A3B
 Run the tests with the packages from `requirements.txt` plus `reportlab`:
 
 ```bash
-for test in test_engtools test_cadtools test_checks test_context test_safety mock_eval; do python tests/$test.py; done
+for test in test_engtools test_cadtools test_checks test_context test_safety test_apps mock_eval; do python tests/$test.py; done
 ```
 
 To try a real model on any OpenAI-compatible endpoint, such as a local `llama-server`:

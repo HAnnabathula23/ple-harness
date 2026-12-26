@@ -332,6 +332,44 @@ async def test_refused_conversation_goes_on(d):
 
 
 @in_folder
+async def test_first_version_is_forced(d):
+  """A model that only looks around is given nothing but its notes to go on."""
+  session = Session(d)
+  session.left = 1000
+  session.time_left = lambda: session.left
+  agent = harness.Agent(session)
+  look = ("bash", {"command": "sleep 1; echo looking"})
+  sent = scripted(agent, [
+      reply("", look), reply("", look), reply("", look), reply("", look),
+      reply("The load is 4.2 kPa. Next: output/a.json."),
+      reply("", ("bash", {"command": "mkdir output; echo 4.2 > output/a.json"})),
+      reply("Done: output/a.json."),
+  ])
+  stream = agent.stream
+
+  async def timed(*args, **kwargs):  # every model call takes a tenth of the time
+    session.left -= 100
+    return await stream(*args, **kwargs)
+
+  agent.stream = timed
+  agent.verified, rounds = 0, harness.VERIFY_ROUNDS
+  harness.VERIFY_ROUNDS = 0
+  try:
+    assert await agent.run() == "Done: output/a.json."
+  finally:
+    harness.VERIFY_ROUNDS = rounds
+  # the third turn brings a reminder, the fourth the request for notes
+  assert [len(m) for m in sent] == [2, 4, 6, 9, 12, 3, 6], [len(m) for m in sent]
+  assert "output/a.json" in sent[3][-1]["content"]
+  assert "The investigation ends here" in sent[4][-1]["content"]
+  order = sent[5][-1]["content"]
+  assert "4.2 kPa" in order and "Write the first version now" in order, order
+  assert "looking" not in json.dumps(sent[5]), sent[5]
+  assert "A first version exists now" in sent[6][-1]["content"], sent[6][-1]
+  assert read(f"{d}/output/a.json") == "4.2\n"
+
+
+@in_folder
 async def test_outages_are_waited_out(d):
   waits = []
 

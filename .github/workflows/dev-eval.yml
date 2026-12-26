@@ -50,12 +50,15 @@ env:
   SPEC: ${{ inputs.tasks }}
   # Dev limits; the env input overrides them. 5.3 hours for the harness leave
   # time for image builds and grading within GitHub's 6-hour job limit (give
-  # tasks with a judge less). The context fits the served model, and trims go
-  # deeper than in Stage 2 because this model reads only about 20 tokens/s.
+  # tasks with a judge less). The context fits the served model. Because this
+  # model reads only about 20 tokens/s and writes 5, trims go deeper than in
+  # Stage 2, tool results are shorter, and the agent is told earlier to write
+  # its first version and to finish: a task has 50 to 80 steps in all.
   DEV_ENV: >-
     TIME_LIMIT_SEC=19000 COMPACT_AT_TOKENS=70000 COMPACT_TO=0.4
     MAX_OUTPUT_TOKENS=12000 AUDIT_TURNS=6 VERIFY_MIN_SEC=2400
-    RETRY_PATIENCE_SEC=1800
+    RETRY_PATIENCE_SEC=1800 TOOL_RESULT_CHARS=12000 DRAFT_AT=0.33
+    LAST_CALL=0.72
 
 jobs:
   plan:

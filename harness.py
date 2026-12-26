@@ -50,6 +50,13 @@ ple-harness additions (each can be switched off for ablations):
   the deliverables that open, and puts one back if a later step breaks it.
 - `SWEEP` (default `1`): before the first model call, list the lines by which
   one project document changes what another requires.
+- `APP_SURVEY` (default `1`): before the first model call, list what the
+  task's own applications hold, and make the text of every record searchable.
+- `DRAFT_AT` (default `0.4`, `0` for never): the share of the time after which
+  an agent without any deliverable has to write a first version, in a new
+  conversation that holds only the task and its notes. `LAST_CALL` (default
+  `0.87`) is the share after which it is told to finish.
+- `TOOL_RESULT_CHARS` (default `30000`): the longest tool result it sees.
 - `TOKEN_BUDGET`, `MAX_TURNS` (default `0`, no limit): soft budgets after
   which the agent is asked to finalize, for score-vs-cost studies.
 - `TASK_TOKEN_CAP` (default `92000000`): the same, for the competition's limit
@@ -60,17 +67,21 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import difflib
 import json
+import mimetypes
 import os
 import posixpath
 import re
 import shlex
+import statistics
 import sys
 import tempfile
 import time
 import types
 from typing import Any
 
+import apps
 import cadtools
 import checks
 import engtools
@@ -111,6 +122,7 @@ AUDIT_KEEP = "/tmp/.harness_audit"
 AUDIT_KEEP_BYTES = 500_000_000  # with more than that it gets no shell
 FILE_CHECKS = _flag("FILE_CHECKS", True)
 SWEEP = DOC_TOOLS and PROBE and _flag("SWEEP", True)
+APP_SURVEY = DOC_TOOLS and _flag("APP_SURVEY", True)
 # turns allowed to finalize after a soft budget runs out
 WRAP_TURNS = 12
 # verification is skipped when less than this much time is left beyond the
@@ -122,12 +134,18 @@ VERIFY_MIN_SEC = int(os.environ.get("VERIFY_MIN_SEC", "600") or 0)
 IMAGE_MAX = 12
 # a rough token cost of one page image, for context accounting
 IMAGE_TOKENS = 1600
-# turns, and shares of the task's time, at which the harness checks that a first
-# version of the deliverables exists: a task with no file scores 0
+# A task with no file scores 0, so the harness checks that a first version of
+# the deliverables exists. After DRAFT_AT of the task's time (or tokens) without
+# one, the investigation ends: the agent goes on from its notes in a new
+# conversation whose only order is to write the files (start_draft()). 0 turns
+# that off. Before and after it there are reminders, at these turns and shares
+# of the time, and every DRAFT_TURNS turns while the files are still missing.
+DRAFT_AT = float(os.environ.get("DRAFT_AT", "0.4") or 0)
+DRAFT_TURNS = 4
 DELIVERABLE_CHECK_TURNS = (40, 80)
-DELIVERABLE_CHECK_TIMES = (0.35, 0.6, 0.8)
+DELIVERABLE_CHECK_TIMES = (0.6 * (DRAFT_AT or 0.6), 0.6, 0.8)
 # share of the task's time after which the agent is told to finish
-LAST_CALL = 0.87
+LAST_CALL = float(os.environ.get("LAST_CALL", "0.87") or 0.87)
 # largest file the document tools fetch from the task container
 MAX_FETCH_BYTES = 80_000_000
 # documents search_documents covers, and its limits
@@ -179,10 +197,34 @@ NOTES_ABOVE = max(0.65, COMPACT_TO)
 # collect: about half of the context the agent itself may use
 REVIEW_CHARS = min(60_000, COMPACT_AT_TOKENS)
 AUDIT_CHARS = min(400_000, COMPACT_AT_TOKENS * 2)
-# at most about a tenth of the context in one tool result
-TOOL_RESULT_CHARS = min(30_000, COMPACT_AT_TOKENS * 2 // 5)
+# characters shown of one tool result: about a tenth of the context at most. A
+# slow model needs minutes to read a long one, so dev runs set less.
+TOOL_RESULT_CHARS = int(
+    os.environ.get("TOOL_RESULT_CHARS") or 0
+) or min(30_000, COMPACT_AT_TOKENS * 2 // 5)
 # MCP tools are offered as functions up to this many characters of JSON in all
 DIRECT_MCP_CHARS = 40_000
+# how long the task's applications may take to start, or to come back, and how
+# long the harness waits for one that answers but offers no tools
+APPS_START_SEC = 300
+NO_TOOLS_SEC = 60
+# longest call of an application: the most that the evaluator allows
+APP_CALL_SEC = 600
+# limits of the survey of what the applications hold: its time, that of one
+# call, the lists asked for, the records of one list and of all that are read,
+# and the characters of the lists that the agent is shown
+SURVEY_SEC = 240
+SURVEY_CALL_SEC = 30
+SURVEY_AT_ONCE = 4  # calls that run together; the evaluator allows 8
+SURVEY_LISTS = 40
+SURVEY_ROWS = 200
+SURVEY_RECORDS = 400
+SURVEY_CHARS = min(16_000, COMPACT_AT_TOKENS // 5)
+APP_RECORDS = "/tmp/app_records"  # one text file per record goes there
+# where answers of the applications go that are no text or too long to show
+APP_RESULTS = "/tmp/app_results"
+# images shown of one application's answer
+APP_IMAGES = 4
 # functions one request may offer (OpenAI's limit), the built-in four included
 MAX_TOOLS = 128
 # the newest tool results stay whole while cutting older ones makes enough room
@@ -356,6 +398,14 @@ OVERVIEW = """
 {overview}
 </workspace_overview>"""
 
+APPS_NOTE = """
+
+<task_applications note="what the task's own applications held at the start, listed by the harness. This is part of \
+the project's record, and most of it is in no project file. Where a list names a folder, each record's full text is \
+there; search_documents covers these texts too. To change a record, use the application's own tools">
+{lists}
+</task_applications>"""
+
 VERIFY_PROMPT = """Before you finish, check your work as the engineer who has to sign it would.
 
 The harness looked at the paths the task names (size in bytes, and whether the file changed during this task):
@@ -363,7 +413,7 @@ The harness looked at the paths the task names (size in bytes, and whether the f
 
 Files created or changed in the project folders during this task:
 {changed}
-{checks}{coverage}{review}
+{calls}{checks}{coverage}{review}
 1. Go through the task statement (repeated below) and your checklist. For each deliverable: is it at the exact path, \
 with the exact name and format? Open it (read_document for Office and PDF files) and confirm it is complete: no \
 placeholders or TODOs, no missing sections, every question answered with a definite value or decision and its basis.
@@ -377,6 +427,18 @@ Task statement:
 <task>
 {instruction}
 </task>"""
+
+CALLS_NOTE = """
+Your calls that may have changed something in the task's own applications, in order:
+{calls}
+Check that every action the task asks for there (send, reply, log, open, close, file, update) is among them, succeeded, \
+and has the right content.
+"""
+
+NO_CALLS_NOTE = """
+None of your calls has changed anything in the task's own applications. If the task asks for an action there (send, \
+reply, log, open, close, file, update), it has not been done.
+"""
 
 CHECKS_NOTE = """
 The harness opened the produced files itself and found:
@@ -449,9 +511,9 @@ You have few turns, so ask for several documents or searches at once, and only w
 Then answer without calling a tool. List concrete defects only, the most serious first: a broken hard limit, a \
 superseded or misread input, a missing deliverable, section or answer, a wrong name, format, unit or number, files \
 that contradict each other. For each give the file, what is wrong, the correct value, and the document and clause or \
-page that shows it. Say "unsure" where you could not confirm something. You cannot see work done inside the task's own \
-applications, so do not report it as missing. No praise. If nothing is wrong, answer "No defects found." Stay under \
-500 words."""
+page that shows it. Say "unsure" where you could not confirm something. Work done inside the task's own applications \
+shows only as calls, where the first message lists them: compare these with the actions the task asks for. No praise. \
+If nothing is wrong, answer "No defects found." Stay under 500 words."""
 
 NO_DEFECTS = re.compile(r"\W*no (?:further |remaining |other )?defects\b", re.I)
 
@@ -471,6 +533,61 @@ DELIVERABLE_NUDGE = (
     " complete first version of every file the task asks for, from what you"
     " know now, and state the assumptions you had to make. Then use the time"
     " left to check and improve it."
+)
+
+# asked for at the end of an investigation that has produced no file
+DRAFT_NOTES_PROMPT = """[harness] {gone:.0%} of the time is gone, and nothing \
+that can be graded exists. {missing} The investigation ends here. This \
+conversation will be removed, and you will write a first version of every \
+deliverable from the notes that you write now. Do not call a tool. Write down:
+1. Each file to deliver: its exact path, name and format, and everything the \
+task wants in it (sections, sheets, objects, fields, answers).
+2. The values that go into it, with their units and sources. For each one you \
+do not have, the assumption you will use, and for each calculation that does \
+not work yet, a simpler method that gives an answer.
+3. The commands and code that worked, the paths of scripts to reuse, and what \
+failed, so that you do not try it again.
+Be specific: whatever you leave out is gone."""
+
+DRAFT_PROMPT = """[harness] {gone:.0%} of the time is gone, and nothing that \
+can be graded exists yet. {missing} A task without files scores nothing. A \
+plain first version scores, and it can be improved. So the investigation is \
+over, and your notes replace the conversation so far:
+
+<notes>
+{notes}
+</notes>
+
+Files created or changed so far, scratch files included:
+{files}
+
+Write the first version now:
+- In your next call, write every file the task asks for (one script may produce \
+them all). Use what the notes hold. Where a value is missing, assume one and say \
+so in the deliverable. Where a calculation does not work, use a simpler one.
+- Until every file exists, read no more project documents, and build no tools \
+of your own.
+- Each file must be complete in form: every part and every answer the task asks \
+for. Open it once to see that it is valid.
+After that, use the time left{time} to check it against the task and to improve \
+it, the weakest part first."""
+
+DRAFT_NUDGE = (
+    "[harness] {turns} steps after you were told to write the first version, it"
+    " is still not there. {missing} Write it in your next call, as simply as"
+    " you have to: a valid file of the right name with the main results is"
+    " worth more than anything you could still find out."
+)
+
+DRAFT_DONE = (
+    "[harness] A first version exists now. {missing}Keep it valid from here on."
+    " Go through the task statement item by item, compare it with the files, and"
+    " fix what is missing or wrong, the most important first{time}."
+)
+
+CAD_HINT = (
+    "\n[harness] read_document(path={path!r}) lists a {kind} file as tables in"
+    " one call, so you need no parser of your own."
 )
 
 LAST_CALL_PROMPT = (
@@ -1274,20 +1391,85 @@ def chat_usage(usage: Any) -> Any:
   )
 
 
+# what a server answers that no longer knows the session, or has restarted
+LOST_SESSION = re.compile(r"HTTP (404|400).*session|session.*not found", re.I)
+
+
+def attachment(item: Any) -> tuple[str, bytes] | None:
+  """Returns the (type, data) of a file in an MCP answer, if `item` is one."""
+  if not isinstance(item, dict):
+    return None
+  kind, data = item.get("mimeType"), item.get("data")
+  if item.get("type") == "resource" and isinstance(item.get("resource"), dict):
+    kind, data = item["resource"].get("mimeType"), item["resource"].get("blob")
+  if not isinstance(data, str) or not data:
+    return None
+  try:
+    return str(kind or ""), base64.b64decode(data)
+  except ValueError:
+    return None
+
+
 class MCPServer(taskbridge.MCPClient):
   """Client wrapper for a single task MCP server and its discovered tools."""
 
   def __init__(self, session: taskbridge.Session, spec: dict[str, Any]):
-    super().__init__(session, spec["url"], client="custom-harness")
+    super().__init__(
+        session, spec["url"], client="custom-harness", timeout_sec=APP_CALL_SEC
+    )
     self.name = spec["name"]
     self.tools: list[dict[str, Any]] = []
 
   async def start(self) -> None:
-    """Initializes the MCP session and fetches the server's tool list."""
-    await self.initialize()
-    self.tools = await self.list_tools()
+    """Initializes the MCP session and fetches the server's tool list.
 
-  async def call(self, name: str, arguments: dict[str, Any]) -> str:
+    An application may still be starting when the task begins, so it gets
+    `APPS_START_SEC` before the task goes on without it.
+    """
+    began = time.monotonic()
+    while True:
+      try:
+        await self.connect()
+        self.tools = await self.list_tools()
+        if self.tools or time.monotonic() - began > NO_TOOLS_SEC:
+          return
+      except (taskbridge.TaskError, RuntimeError, ValueError):
+        if time.monotonic() - began > APPS_START_SEC:
+          raise
+      await asyncio.sleep(5)
+
+  async def connect(self) -> None:
+    """Opens a new MCP session."""
+    self.headers.pop("Mcp-Session-Id", None)
+    self.headers.pop("MCP-Protocol-Version", None)
+    await self.initialize()
+
+  async def ask(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    """Calls a tool, again if the server has restarted since the last call.
+
+    It is only called again when the server cannot have done anything: nothing
+    listened there, or it did not know the session.
+    """
+    end, new_sessions = time.monotonic() + APPS_START_SEC, 0
+    while True:
+      try:
+        return await self.call_tool(name, arguments)
+      except taskbridge.MCPError as exc:
+        if not LOST_SESSION.search(str(exc)) or new_sessions >= 2:
+          raise
+        new_sessions += 1
+      except taskbridge.TaskError as exc:
+        if "refused" not in str(exc).lower() or time.monotonic() > end:
+          raise
+        await asyncio.sleep(5)
+      try:
+        await self.connect()
+      except (taskbridge.TaskError, RuntimeError, ValueError):
+        await asyncio.sleep(5)
+
+  async def call(
+      self, name: str, arguments: dict[str, Any]
+  ) -> tuple[str, list[tuple[str, bytes]]]:
     """Calls tool `name` on the MCP server and formats the result as text.
 
     Args:
@@ -1295,10 +1477,11 @@ class MCPServer(taskbridge.MCPClient):
       arguments: Tool input arguments dictionary.
 
     Returns:
-      Formatted text output (prefixed with `error: ` if `isError` is set).
+      (text, files): the output, prefixed with `error: ` if `isError` is set,
+      and the (type, data) of the images and other files in it.
     """
-    result = await self.call_tool(name, arguments)
-    parts = []
+    result = await self.ask(name, arguments)
+    parts, files = [], []
     content = (
         result.get("content") if isinstance(result.get("content"), list) else []
     )
@@ -1306,16 +1489,21 @@ class MCPServer(taskbridge.MCPClient):
       kind = item.get("type") if isinstance(item, dict) else None
       if kind == "text":
         parts.append(str(item.get("text", "")))
-      elif kind == "resource":
-        parts.append(json.dumps(item.get("resource"))[:TOOL_RESULT_CHARS])
+      elif file := attachment(item):
+        files.append(file)
+      elif kind == "resource" and isinstance(item.get("resource"), dict):
+        text = item["resource"].get("text")
+        parts.append(
+            text if isinstance(text, str) else json.dumps(item["resource"])
+        )
       elif kind == "resource_link":  # its uri, name and mimeType
-        parts.append(json.dumps(item)[:TOOL_RESULT_CHARS])
+        parts.append(json.dumps(item))
       else:
         parts.append(f"[{kind or 'unknown'} content not shown]")
     if not parts and result.get("structuredContent") is not None:
       parts.append(json.dumps(result["structuredContent"]))
-    text = "\n".join(parts) or "(no content)"
-    return f"error: {text}" if result.get("isError") else text
+    text = "\n".join(parts) or ("" if files else "(no content)")
+    return f"error: {text}" if result.get("isError") else text, files
 
 
 class Reply:
@@ -1548,6 +1736,11 @@ class Agent:
     self.turns = 0
     self.total_sec: float | None = None  # the task's time after the probe
     self.time_checks = list(DELIVERABLE_CHECK_TIMES)
+    self.drafted = not DRAFT_AT  # whether the draft stage has had its chance
+    self.draft_turn: int | None = None  # the turn it began, until a file exists
+    self.step_times: list[float] = []  # seconds each of the last turns took
+    self.last_step = time.monotonic()
+    self.hinted: set[str] = set()  # CAD file types read_document was used for
     self.last_call = False  # whether the agent has been told to finish
     # whether session.final_message holds a finished answer
     self.answered = False
@@ -1560,6 +1753,10 @@ class Agent:
     self.inventory: list[tuple[int, str]] = []  # (size, path) at the start
     self.touched = ""  # the arguments of every tool call, for coverage
     self.mcp_used: set[str] = set()
+    self.app_files = 0  # answers of applications kept as files
+    self.app_calls: list[str] = []  # calls that may have changed something
+    self.app_heads: list[str] = []  # what the applications hold, list by list
+    self.app_records: list[tuple[str, str]] = []  # (path, text) of each record
     self.index: checks.DocIndex | None = None
     self.not_indexed: list[str] = []
     self.gated = False  # whether the file gate has been used
@@ -1608,6 +1805,11 @@ class Agent:
     """
     mcp = await self.safely(self.connect_mcp(), "")
     overview = await self.safely(self.probe(), "") if PROBE else ""
+    lists = (
+        await self.safely(self.survey_apps(), "")
+        if APP_SURVEY and self.mcp
+        else ""
+    )
     sweep = await self.safely(self.sweep(), "") if SWEEP else ""
     if self.epoch is None:
       await self.safely(self.mark_start(), None)
@@ -1625,9 +1827,11 @@ class Agent:
             "role": "user",
             "content": self.session.instruction
             + (OVERVIEW.format(overview=overview) if overview else "")
+            + (APPS_NOTE.format(lists=lists) if lists else "")
             + (SWEEP_NOTE.format(lines=sweep) if sweep else ""),
         },
     ]
+    self.last_step = time.monotonic()
     try:
       return await self.loop()
     finally:
@@ -1761,9 +1965,11 @@ class Agent:
         self.messages.append(
             {"role": "tool", "tool_call_id": call["id"], "content": result}
         )
-      left = self.session.time_left()
-      if left is not None:
-        self.messages[-1]["content"] += f"\n[{int(left // 60)} minutes left]"
+      now = time.monotonic()
+      self.step_times = self.step_times[-9:] + [now - self.last_step]
+      self.last_step = now
+      if left := self.time_text():
+        self.messages[-1]["content"] += f"\n[{left}]"
       self.attach_images()
       if self.wrap_turns is None and self.over_budget():
         self.wrap_turns = 0
@@ -1922,6 +2128,35 @@ changed "$(pwd)" /app /filesystem /workdir /workspace /data /output
     files = list(dict.fromkeys(files))
     return named.strip() or "(the task names no absolute paths)", files
 
+  def time_text(self) -> str:
+    """Says how much time is left and, once they are few, how many steps.
+
+    A model does not notice how long its steps take. Told "150 minutes left" it
+    plans as if that were plenty, though it may be 40 steps.
+    """
+    left = self.session.time_left()
+    if left is None:
+      return ""
+    text = f"{int(left // 60)} minutes left"
+    if len(self.step_times) >= 3:
+      # the median: a review or a trim between two steps is no measure
+      pace = max(1.0, statistics.median(self.step_times))
+      steps = int(max(0.0, left - self.finish_margin) / pace)
+      if steps < 100:
+        text += f", about {steps} more steps at this pace"
+    return text
+
+  def gone(self) -> float:
+    """Returns the share used of the time, or of the tokens if that is more."""
+    left, shares = self.session.time_left(), [0.0]
+    if left is not None and self.total_sec:
+      shares.append(1 - left / self.total_sec)
+    used = self.totals["input"] + self.totals["output"]
+    shares += [used / cap for cap in (TOKEN_BUDGET, TASK_TOKEN_CAP) if cap]
+    if MAX_TURNS:
+      shares.append(self.turns / MAX_TURNS)
+    return max(shares)
+
   async def pace(self) -> str:
     """Checks the agent's progress against the clock.
 
@@ -1936,11 +2171,21 @@ changed "$(pwd)" /app /filesystem /workdir /workspace /data /output
       self.last_call = True
       await self.session.log(f"pace: told to finish, {left:.0f} s left")
       return LAST_CALL_PROMPT.format(minutes=max(1, int(left // 60)))
+    if self.draft_turn is not None:
+      return await self.watch_draft()
+    if self.last_call:
+      return ""
+    # not once the agent has said it is done: then the check round lists what
+    # is missing
+    if not self.drafted and not self.verified and self.gone() >= DRAFT_AT:
+      self.drafted = True
+      if missing := await self.missing_work():
+        return await self.start_draft(missing)
     due = self.turns in DELIVERABLE_CHECK_TURNS
     while self.time_checks and gone >= self.time_checks[0]:
       self.time_checks.pop(0)
       due = True
-    missing = await self.missing_work() if due and not self.last_call else ""
+    missing = await self.missing_work() if due else ""
     if not missing:
       return ""
     await self.session.log(
@@ -1951,6 +2196,115 @@ changed "$(pwd)" /app /filesystem /workdir /workspace /data /output
         gone=f"{gone:.0%} of the time is gone. " if gone else "",
         missing=missing,
     )
+
+  async def start_draft(self, missing: str) -> str:
+    """Ends an investigation that has produced no file, for a first version.
+
+    In practice runs, reminders alone were ignored up to five times per task: a
+    model deep in one line of work reads them and goes on with it. In a new
+    conversation there is nothing to go on with but the task, its own notes and
+    this order.
+
+    Args:
+      missing: What missing_work() said.
+
+    Returns:
+      The order, to be added to the new conversation.
+    """
+    began, turns, gone = time.monotonic(), len(self.messages) - 2, self.gone()
+    notes = ""
+    try:
+      reply = await self.ask(
+          self.messages + [{
+              "role": "user",
+              "content": DRAFT_NOTES_PROMPT.format(gone=gone, missing=missing),
+          }],
+          "none",
+          self.finish_margin,
+      )
+      await self.report(reply)
+      notes = visible(reply.text)
+    except (openai.OpenAIError, asyncio.TimeoutError) as exc:
+      await self.session.log(
+          f"draft: notes failed ({str(exc)[:200] or 'out of time'})"
+      )
+    if notes:
+      self.recap = notes
+    else:
+      notes = "\n\n".join(filter(None, [
+          self.recap,
+          "The last steps, shortened:\n" + self.last_steps(40_000),
+      ]))
+    if self.notes:
+      notes += "\n\nYour saved notes (notes tool):\n" + self.notes
+    _, files = await self.inspect_outputs()
+    files += await self.scratch_files()
+    self.messages = self.messages[:2]
+    self.draft_turn, self.no_notes_below = self.turns, 0
+    await self.session.log(
+        f"pace: turn {self.turns}, {began - self.started:.0f} s: draft stage,"
+        f" {turns} messages replaced by {len(notes)} characters of notes in"
+        f" {time.monotonic() - began:.0f} s: {missing[:300]}"
+    )
+    time_left = self.time_text()
+    return DRAFT_PROMPT.format(
+        gone=gone,
+        missing=missing,
+        notes=notes,
+        files="\n".join(files[:120]) or "(none)",
+        time=f" ({time_left})" if time_left else "",
+    )
+
+  async def watch_draft(self) -> str:
+    """Says so once the first version exists, and repeats the order until then."""
+    missing, turns = await self.missing_work(), self.turns - self.draft_turn
+    if missing:
+      if turns % DRAFT_TURNS:
+        return ""
+      await self.session.log(f"pace: no first version {turns} turns later")
+      return DRAFT_NUDGE.format(turns=turns, missing=missing)
+    self.draft_turn = None
+    rest = await self.missing_names()
+    await self.session.log(
+        f"pace: a first version after {turns} turns"
+        + (f"; still missing: {', '.join(rest)[:300]}" if rest else "")
+    )
+    if self.last_call:  # it has been told to finish
+      return ""
+    time_left = self.time_text()
+    return DRAFT_DONE.format(
+        missing=(
+            "Of the files the task names, these are still missing:"
+            f" {', '.join(rest[:8])}. "
+            if rest
+            else ""
+        ),
+        time=f" ({time_left})" if time_left else "",
+    )
+
+  async def scratch_files(self) -> list[str]:
+    """Lists the files the agent keeps in its scratch folder."""
+    try:
+      result = await self.session.exec(
+          "find /tmp/work -type f -print 2>/dev/null | sort | head -n 40", 30
+      )
+    except taskbridge.TaskError:
+      return []
+    return [
+        line
+        for line in (result.get("output") or "").split("\n")
+        if line.startswith("/")
+    ]
+
+  async def missing_names(self) -> list[str]:
+    """Lists the files the task names that are not there, or not changed."""
+    named, files = await self.inspect_outputs()
+    missing = [n[8:] for n in named.splitlines() if n.startswith("MISSING ")]
+    return missing + [
+        o
+        for o in self.outputs
+        if not any(p.endswith("/" + o) for p in missing + files)
+    ]
 
   async def missing_work(self) -> str:
     """Says that no deliverable exists yet, or "" as soon as one does."""
@@ -1968,7 +2322,7 @@ changed "$(pwd)" /app /filesystem /workdir /workspace /data /output
     if missing:
       # files elsewhere may be scratch: only these are known to be wanted
       return (
-          "The task names files that do not exist yet: "
+          "The task asks for files that you have not written yet: "
           + ", ".join(missing[:8])
           + "."
       )
@@ -2032,11 +2386,20 @@ changed "$(pwd)" /app /filesystem /workdir /workspace /data /output
     return VERIFY_PROMPT.format(
         paths=named,
         changed=changed,
+        calls=self.calls_note(),
         checks=found + (ABSENT_NOTE.format(names=absent) if absent else ""),
         coverage=COVERAGE_NOTE.format(items=missed) if missed else "",
         review=review,
         instruction=self.session.instruction,
     )
+
+  def calls_note(self) -> str:
+    """Lists the agent's calls that may have changed an application."""
+    if not self.mcp:
+      return ""
+    if not self.app_calls:
+      return NO_CALLS_NOTE
+    return CALLS_NOTE.format(calls=clip("\n".join(self.app_calls), 12_000))
 
   def absent(self, files: list[str]) -> str:
     """Lists file names in the task statement that nothing produced has."""
@@ -2088,10 +2451,23 @@ changed "$(pwd)" /app /filesystem /workdir /workspace /data /output
                 f"Task statement:\n<task>\n{self.session.instruction}\n</task>"
                 "\n\nFiles produced:\n"
                 + ("\n".join(parts) or "(none)")
+                + (
+                    "\n\nThe engineer's calls that may have changed something in"
+                    " the task's own applications:\n"
+                    + (clip("\n".join(self.app_calls), 12_000) or "(none)")
+                    if self.mcp
+                    else ""
+                )
                 + f"\n\nThe engineer's summary:\n{summary}"
                 + (
                     "\n\nProject files:\n"
                     + "\n".join(p for _, p in self.inventory[:300])
+                    + (
+                        "\n\nWhat the applications held at the start:\n"
+                        + "\n".join(self.app_heads)
+                        if self.app_heads
+                        else ""
+                    )
                     if audit
                     else ""
                 )
@@ -2520,6 +2896,8 @@ changed "$(pwd)" /app /filesystem /workdir /workspace /data /output
         self.not_indexed.append(path)
         continue
       self.index.add(path, text)
+    for path, text in self.app_records:
+      self.index.add(path, text)
     await self.session.log(
         f"indexed {len(self.index.docs)} documents in"
         f" {time.monotonic() - started:.0f} s; {len(self.not_indexed)} left out"
@@ -2541,7 +2919,7 @@ changed "$(pwd)" /app /filesystem /workdir /workspace /data /output
 
   async def sweep(self) -> str:
     """Lists lines by which one document changes what another requires."""
-    if not self.inventory:
+    if not self.inventory and not self.app_records:
       return ""
     index = await self.build_index()
     return index.search(checks.CHANGE, limit=40, per_file=4, width=240)
@@ -2635,6 +3013,7 @@ changed "$(pwd)" /app /filesystem /workdir /workspace /data /output
     return out.decode("utf-8", "replace")
 
   async def read_document(self, path: str, **args: Any) -> str:
+    self.hinted.add(engtools.ext(path))
     text = await self.to_text(path, await self.fetch(path, cache=False), args)
     offset = max(0, int(args.get("offset") or 0))
     # with the note it must fit in one result, or clip() cuts out the middle
@@ -2700,7 +3079,7 @@ changed "$(pwd)" /app /filesystem /workdir /workspace /data /output
       }]
     self.messages.append({
         "role": "user",
-        "content": [{"type": "text", "text": "Images from view_pages:"}]
+        "content": [{"type": "text", "text": "Images from the tools:"}]
         + [
             {"type": "image_url", "image_url": {"url": u}}
             for u in self.pending_images
@@ -2799,6 +3178,221 @@ changed "$(pwd)" /app /filesystem /workdir /workspace /data /output
             f"{s}: {', '.join(names)}" for s, names in servers.items()
         )
     )
+
+  def mcp_name(self, name: str) -> str:
+    """Finds the tool that a name without its server's prefix means."""
+    if name in self.mcp:
+      return name
+    same = [n for n, (_, t) in self.mcp.items() if t["name"] == name]
+    return same[0] if len(same) == 1 else name
+
+  async def use_app(self, name: str, args: dict[str, Any]) -> str:
+    """Runs a tool of the task's applications for the agent."""
+    server, t = self.mcp[name]
+    self.mcp_used.add(server.name)
+    left = self.session.time_left()
+    call = server.call(t["name"], await self.file_args(args))
+    try:
+      text, files = await (
+          call
+          if left is None
+          else asyncio.wait_for(call, max(1, left - self.finish_margin))
+      )
+      result = await self.app_result(t["name"], text, files)
+    except asyncio.TimeoutError:
+      result = "error: no answer before the task's time was up"
+    except (taskbridge.TaskError, RuntimeError) as exc:
+      result = f"error: {exc}"  # it may have been done all the same
+    if apps.changes(t) and not apps.runs_code(t):
+      self.app_calls.append(
+          f"- {t['name']} {clip(json.dumps(args, ensure_ascii=False), 700)} ->"
+          f" {clip(' '.join(result.split()), 240)}"
+      )
+    return result
+
+  async def app_result(
+      self, tool: str, text: str, files: list[tuple[str, bytes]]
+  ) -> str:
+    """Turns an application's answer into a tool result.
+
+    Its images follow after the tool results, as those of view_pages do. Other
+    files, and a text too long to show, are kept in the task container: calling
+    the application again would give the same shortened text.
+    """
+    shown = hidden = 0
+    for kind, data in files:
+      if not kind.startswith("image/"):
+        path = await self.keep_answer(tool, data, kind)
+        text += f"\n[a file of {len(data)} bytes ({kind}), kept as {path}]"
+        continue
+      if not VISION or self.vision_off or shown >= APP_IMAGES:
+        hidden += 1
+        continue
+      try:
+        urls, _ = await convert(engtools.render, "image", data)
+      except ValueError as exc:
+        text += f"\n[an image that cannot be shown: {exc}]"
+        continue
+      self.pending_images += urls
+      shown += 1
+    if shown:
+      text += f"\n[{shown} image(s) follow after the tool results]"
+    if hidden:
+      text += f"\n[{hidden} image(s) not shown]"
+    text = text.strip()
+    if len(text) <= TOOL_RESULT_CHARS:
+      return text
+    path = await self.keep_answer(tool, text, "text/plain")
+    note = (
+        f"[{len(text)} characters, shortened here; all of it is in {path}: search"
+        " it with bash]\n"
+    )
+    # room for the line that clip() puts where it cuts
+    return note + clip(text, TOOL_RESULT_CHARS - len(note) - 60)
+
+  async def keep_answer(self, tool: str, data: bytes | str, kind: str) -> str:
+    """Writes a long or binary answer to a file; returns where it is."""
+    self.app_files += 1
+    name = re.sub(r"[^A-Za-z0-9_-]", "_", tool)[:60]
+    end = ".txt" if kind == "text/plain" else mimetypes.guess_extension(kind)
+    path = f"{APP_RESULTS}/{self.app_files:03d}_{name}{end or '.bin'}"
+    try:
+      await self.session.write_file(path, data)
+    except taskbridge.TaskError as exc:
+      return f"(could not be written: {exc})"
+    return path
+
+  # --- ple-harness: what the applications hold ----------------------------------
+
+  async def survey_apps(self) -> str:
+    """Lists what the task's applications hold, and reads their records.
+
+    An agent that only looks at the files misses what a wiki page or a work
+    package says. Each record's text goes to a file in the task container and
+    into the index of search_documents, so that one search covers everything.
+    Only tools that list or read are called.
+
+    Returns:
+      The lists, for the first prompt, or "" if there are none.
+    """
+    began = time.monotonic()
+    end = began + SURVEY_SEC
+    disk = {posixpath.basename(p).lower() for _, p in self.inventory}
+    lists, blocks = [], []
+    for name, (server, t) in self.mcp.items():
+      args = apps.list_arguments(t)
+      if args is None or len(lists) >= SURVEY_LISTS or time.monotonic() > end:
+        continue
+      if records := await self.app_rows(server, t, args, end):
+        lists.append((name, server, t, records))
+    # the short lists first: if time runs out, more kinds of records are read
+    for name, server, t, records in sorted(lists, key=lambda e: len(e[3])):
+      head = f"{name}: {len(records)} records"
+      if apps.on_disk(records, disk):
+        blocks.append([f"{head}, files that the project folders have too"])
+        continue
+      folder = await self.app_texts(server, t, records, end)
+      if folder:
+        head += f", as text in {folder}/<n>.txt"
+        if time.monotonic() > end:
+          head += " (time ran out: read the ones you need with the tools)"
+      read = apps.reader(t, server.tools)
+      blocks.append(
+          [head] + apps.table(records, bool(folder), read[1] if read else "")
+      )
+    self.app_heads = [block[0] for block in blocks]
+    await self.session.log(
+        f"applications: {len(blocks)} lists, {len(self.app_records)} records"
+        f" read in {time.monotonic() - began:.0f} s"
+    )
+    return apps.fit(blocks, SURVEY_CHARS)
+
+  async def survey_call(
+      self, server: MCPServer, t: dict[str, Any], args: dict[str, Any],
+      end: float,
+  ) -> dict[str, Any]:
+    """Calls a reading tool for the survey; returns {} if it does not work."""
+    wait = min(SURVEY_CALL_SEC, end - time.monotonic())
+    if wait <= 0:
+      return {}
+    try:
+      result = await asyncio.wait_for(
+          server.ask(t["name"], apps.wrapped(args, apps.arguments(t)[2])), wait
+      )
+    except (
+        taskbridge.TaskError, RuntimeError, ValueError, asyncio.TimeoutError
+    ):
+      return {}
+    return {} if apps.failure(result) else result
+
+  async def app_rows(
+      self, server: MCPServer, t: dict[str, Any], args: dict[str, Any],
+      end: float,
+  ) -> list[dict[str, Any]]:
+    """Returns the records that a list tool lists, page by page."""
+    records: list[dict[str, Any]] = []
+    more: dict[str, Any] | None = args
+    while more is not None and len(records) < SURVEY_ROWS:
+      result = await self.survey_call(server, t, more, end)
+      if not result and more and not records:  # its limit may be lower
+        more = {}
+        result = await self.survey_call(server, t, more, end)
+      data = apps.payload(result)
+      page = apps.rows(data)
+      if not page:
+        break
+      records += page
+      more = apps.next_arguments(t, more, data, len(page), len(records))
+    return records[:SURVEY_ROWS]
+
+  async def app_texts(
+      self, server: MCPServer, t: dict[str, Any],
+      records: list[dict[str, Any]], end: float,
+  ) -> str:
+    """Reads the records of a list and writes each one to a text file.
+
+    Returns:
+      The folder of the files, or "" if the list itself says all there is.
+    """
+    read = apps.reader(t, server.tools)
+    more = apps.details(t, server.tools)
+    if apps.settings(t) or not (
+        read or more or any(len(apps.record_text(r)) > 400 for r in records)
+    ):
+      return ""
+    slots = asyncio.Semaphore(SURVEY_AT_ONCE)
+
+    async def text_of(record: dict[str, Any]) -> str:
+      async with slots:
+        text = apps.record_text(record)
+        if read:
+          value = apps.value_for(read[1], t, record)
+          result = value is not None and await self.survey_call(
+              server, read[0], {read[1]: value}, end
+          )
+          text = apps.record_text(apps.payload(result)) if result else text
+        for tool_, argument in more:
+          value = apps.value_for(argument, t, record)
+          result = value is not None and await self.survey_call(
+              server, tool_, {argument: value}, end
+          )
+          for detail in apps.rows(apps.payload(result)) if result else []:
+            text += f"\n\n[{tool_['name']}]\n{apps.record_text(detail)}"
+        return text
+
+    room = SURVEY_RECORDS - len(self.app_records)
+    texts = await asyncio.gather(*map(text_of, records[: max(0, room)]))
+    folder = f"{APP_RECORDS}/{re.sub(r'[^A-Za-z0-9_-]', '_', t['name'])}"
+    for n, text in enumerate(texts, 1):
+      path = f"{folder}/{n}.txt"
+      try:
+        await self.session.write_file(path, text + "\n")
+      except taskbridge.TaskError as exc:  # search_documents still has them
+        await self.session.log(f"applications: {path} not written: {exc}")
+        folder = ""
+        break
+      self.app_records.append((path, text))
+    return folder if texts else ""
 
   def find_mcp(self, query: str) -> str:
     """Finds MCP tools matching `query` and formats their schemas.
@@ -3491,12 +4085,14 @@ changed "$(pwd)" /app /filesystem /workdir /workspace /data /output
       if name == "mcp_call":
         name, args = str(args.get("tool", "")), args.get("arguments") or {}
         args = json.loads(args) if isinstance(args, str) else args
+        name = self.mcp_name(name)
         if name not in self.mcp:
-          return f"error: no tool named {name!r}; use mcp_find"
+          near = difflib.get_close_matches(name, self.mcp, 5, 0.5)
+          return f"error: no tool named {name!r}; use mcp_find" + (
+              f" (similar names: {', '.join(near)})" if near else ""
+          )
       if name in self.mcp:
-        server, t = self.mcp[name]
-        self.mcp_used.add(server.name)
-        return clip(await server.call(t["name"], await self.file_args(args)))
+        return await self.use_app(name, args)
       if name == "mcp_find":
         return self.find_mcp(str(args.get("query", "")))
       if name == "notes" and DOC_TOOLS:
@@ -3572,7 +4168,19 @@ changed "$(pwd)" /app /filesystem /workdir /workspace /data /output
     return (
         "exit code"
         f" {result['exit_code']}{note}\n{result['output'] or '(no output)'}"
+        + (self.cad_hint(command) if DOC_TOOLS else "")
     )
+
+  def cad_hint(self, command: str) -> str:
+    """Names read_document, once per type, when a command opens a CAD file."""
+    for _, path in self.inventory:
+      kind = engtools.ext(path)
+      if kind not in (".ifc", ".dxf") or kind in self.hinted:
+        continue
+      if posixpath.basename(path) in command or f"*{kind}" in command:
+        self.hinted.add(kind)
+        return CAD_HINT.format(path=path, kind=kind)
+    return ""
 
   async def read_file(self, path: str) -> str:
     """Reads a UTF-8 text file from `path` in the task container.

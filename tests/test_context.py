@@ -35,7 +35,7 @@ def check(name: str, ok: bool, detail: object = "") -> None:
 class Session:
   """Stands in for the evaluator's session."""
 
-  workdir, mcp_servers, final_message = "/app", [], ""
+  workdir, mcp_servers, final_message, limits = "/app", [], "", {}
 
   def __init__(self, instruction: str = "Write /app/output/a.json."):
     self.instruction, self.lines, self.left = instruction, [], None
@@ -241,19 +241,21 @@ async def clock() -> None:
   a = agent(Server(4))
   s = a.session
   a.epoch, a.total_sec = 1, 1000.0
-  s.left = 700.0
+  a.drafted = True  # the draft stage has tests of its own
+  s.left = 780.0
   check("no reminder early on", await a.pace() == "")
-  s.left = 640.0
+  s.left = 740.0
   said = await a.pace()
-  check("a reminder after a third of the time",
-        "36% of the time is gone" in said and "/app/output/a.json" in said,
+  check("a reminder after a quarter of the time",
+        "26% of the time is gone" in said and "/app/output/a.json" in said,
         said)
   check("only once", await a.pace() == "")
   s.left, s.output = 390.0, "120 changed /app/output/a.json\n@@CHANGED@@\n"
   check("none when the file exists", await a.pace() == "")
   s.left, s.output = 190.0, (
       "MISSING /app/output/a.json\n@@CHANGED@@\n/app/scratch.py\n")
-  check("a scratch file is not a deliverable", "do not exist" in await a.pace())
+  check("a scratch file is not a deliverable",
+        "not written yet" in await a.pace())
   s.left = 120.0
   check("the last call comes once", "nearly used up" in await a.pace()
         and await a.pace() == "")
@@ -283,6 +285,137 @@ async def clock() -> None:
   check("unless the agent works in the task's own apps", await a.pace() == "")
 
 
+def investigating(notes: str | None, clock: float = 610.0):
+  """An agent some turns into a task of 1000 s without a file; its server."""
+  server = Server(4)
+  a = agent(server, notes)
+  a.epoch, a.total_sec, a.turns, a.session.left = 1, 1000.0, 9, clock
+  for n in range(9):
+    a.messages += [
+        {"role": "assistant", "content": f"thought {n}", "tool_calls": [
+            {"id": f"d{n}", "type": "function",
+             "function": {"name": "bash", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": f"d{n}", "content": f"result {n}"}]
+  a.time_checks = []
+  return a, server
+
+
+async def drafts() -> None:
+  notes = "Notes: span 3.3 m, assume 1.5 kPa of snow."
+  a, server = investigating(notes)
+  s = a.session
+  first_two = a.messages[:2]
+  check("no draft stage before its time", await a.pace() == ""
+        and len(a.messages) == 20)
+  s.left = 590.0
+  a.note("add", "- S-101 governs")
+  said = await a.pace()
+  check("without a file, notes replace the conversation at 40%",
+        a.messages == first_two and "41% of the time is gone" in said
+        and notes in said and "S-101 governs" in said
+        and "/app/output/a.json" in said, said)
+  choice, asked = server.asked[-1]
+  check("the notes are asked for without tools, at the end of the old one",
+        choice == "none" and len(asked) == 21
+        and "The investigation ends here" in asked[-1]["content"], choice)
+  check("the notes last beyond the next trim", a.recap == notes)
+  said = []
+  for a.turns in range(10, 19):
+    said.append(await a.pace())
+  check("the order is repeated every four turns",
+        [bool(t) for t in said] == [False] * 3 + [True] + [False] * 3
+        + [True, False] and said[3].startswith("[harness] 4 steps")
+        and len(server.asked) == 1, said)
+  s.output = ("120 changed /app/output/a.json\nMISSING /app/output/b.json\n"
+              "@@CHANGED@@\n/app/output/a.json\n")
+  said = await a.pace()
+  check("a first file ends the stage, and the missing ones are named",
+        "A first version exists" in said and "/app/output/b.json" in said, said)
+  s.output = "MISSING /app/output/a.json\n@@CHANGED@@\n"
+  a.turns = 22
+  check("there is only one draft stage", await a.pace() == "")
+
+  a, server = investigating(None)
+  a.recap, a.session.left = "Older notes: beam B4.", 500.0
+  said = await a.pace()
+  check("without new notes, the old ones and the last steps are used",
+        "Older notes: beam B4." in said and "thought 8" in said
+        and "result 8" in said and len(a.messages) == 2, said)
+
+  a, server = investigating(notes)
+  a.session.left, a.session.output = 500.0, (
+      "9 changed /app/output/a.json\n@@CHANGED@@\n")
+  check("no draft stage when a file exists", await a.pace() == ""
+        and len(a.messages) == 20 and not server.asked)
+  a, server = investigating(notes)
+  a.session.left, a.verified = 500.0, 1
+  check("nor in the check round", await a.pace() == ""
+        and len(a.messages) == 20)
+  a, server = investigating(notes)
+  a.outputs, a.session.left = [], 500.0
+  a.session.output = "(the task names no absolute paths)\n@@CHANGED@@\n"
+  a.mcp_used.add("mail")
+  check("nor for work inside the task's apps", await a.pace() == ""
+        and len(a.messages) == 20)
+
+  a, server = investigating(notes, 900.0)
+  a.totals["input"] = int(harness.TASK_TOKEN_CAP * 0.41)
+  said = await a.pace()
+  check("used tokens count like used time", "41% of the time" in said, said)
+
+  a, server = investigating(notes, 120.0)
+  check("the last call comes first", "nearly used up" in await a.pace())
+  a.draft_turn, a.turns = 5, 9
+  check("a file still missing then is still asked for",
+        "4 steps after" in await a.pace())
+  a.session.output = "9 changed /app/output/a.json\n@@CHANGED@@\n"
+  check("and once it exists there is nothing to add", await a.pace() == ""
+        and a.draft_turn is None)
+
+
+async def steps_left() -> None:
+  a = agent(Server(4))
+  check("no time limit, no time text", a.time_text() == "")
+  a.session.left, a.finish_margin = 3780.0, 180
+  check("minutes only, until some steps are timed",
+        a.time_text() == "63 minutes left", a.time_text())
+  a.step_times = [200.0, 180.0, 4000.0, 210.0, 190.0]
+  check("then the steps that fit, whatever one long step took",
+        a.time_text() == "63 minutes left, about 18 more steps at this pace",
+        a.time_text())
+  a.step_times = [20.0, 21.0, 19.0]
+  check("many steps are not counted", a.time_text() == "63 minutes left",
+        a.time_text())
+  a.step_times, a.session.left = [200.0] * 3, 100.0
+  check("nor fewer than none",
+        a.time_text() == "1 minutes left, about 0 more steps at this pace",
+        a.time_text())
+
+
+async def cad_hints() -> None:
+  a = agent(Server(4))
+  a.inventory = [(9, "/app/in/model.ifc"), (9, "/app/in/s-101.dxf"),
+                 (9, "/app/in/s-102.dxf"), (9, "/app/in/spec.pdf")]
+  a.session.output = "ok"
+  said = [await a.run_tool("bash", {"command": c}) for c in (
+      "ls", "pdftotext in/spec.pdf -", "python3 parse.py in/model.ifc",
+      "python3 parse.py in/model.ifc", "python3 parse.py in/*.dxf",
+      "python3 parse.py in/s-102.dxf")]
+  check("the tables tool is named once per type of CAD file",
+        ["read_document(" in t for t in said]
+        == [False, False, True, False, True, False]
+        and "'/app/in/model.ifc'" in said[2], said)
+
+  async def tables(*_args):
+    return "tables"
+
+  a = agent(Server(4))
+  a.inventory, a.to_text, a.fetch = [(9, "/app/m.ifc")], tables, tables
+  await a.run_tool("read_document", {"path": "/app/m.ifc"})
+  check("and not once it has been used", "read_document(" not in
+        await a.run_tool("bash", {"command": "grep IFCBEAM /app/m.ifc"}))
+
+
 async def images() -> None:
   a = agent(Server(4))
   sizes = []
@@ -297,7 +430,7 @@ async def images() -> None:
 
 async def main() -> None:
   for part in (long_run, keeps_recent, takes_notes, notes_fail, context_full,
-               clock, images):
+               clock, drafts, steps_left, cad_hints, images):
     print(f"-- {part.__name__}")
     await part()
 

@@ -455,6 +455,10 @@ class DocIndex:
           path: [(p, t, m) for p, t in lines if (m := query.search(t))]
           for path, lines in self.docs.items()
       }
+    # with hits in many documents, fewer lines of each, so that more are shown
+    per_file = min(
+        per_file, max(2, limit // max(1, sum(map(bool, found.values()))))
+    )
     for path, hits in found.items():
       room = min(per_file, limit - len(out))
       for place, text, m in hits[: max(0, room)]:

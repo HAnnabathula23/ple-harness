@@ -22,3 +22,5 @@ env:
   AUDIT_BASH: "1"
   FILE_CHECKS: "1"
   SWEEP: "1"
+  APP_SURVEY: "1"
+  DRAFT_AT: "0.4"
