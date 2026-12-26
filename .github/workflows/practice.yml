@@ -1,0 +1,48 @@
+# Runs the harness on practice tasks written for this repository, with open
+# models on a hosted API. Those models are far stronger than what the runner can
+# serve itself (dev-eval), so this shows how the harness behaves with a model
+# closer to the one of Stage 2. The API's terms let its owner learn from what it
+# is sent, so no competition data ever goes there: this workflow has no access to
+# the dataset, and must not get it.
+#
+# The public log shows scores, tokens and times. The models' own words are
+# encrypted with RESULTS_PASSPHRASE; fetch them with ci/collect.sh.
+name: practice
+
+on:
+  workflow_dispatch:
+    inputs:
+      models:
+        description: Models of the API, separated by spaces
+        required: true
+      mode:
+        type: choice
+        options: [probe]
+        default: probe
+
+permissions:
+  contents: read
+
+jobs:
+  practice:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    env:
+      LIVE_BASE_URL: https://integrate.api.nvidia.com/v1
+      MODELS: ${{ inputs.models }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install the harness's packages
+        run: |
+          pipx install uv
+          uv venv --python 3.12 ../venv
+          uv pip install --python ../venv/bin/python -r requirements.txt
+      - name: Probe
+        if: inputs.mode == 'probe'
+        env:
+          LIVE_API_KEY: ${{ secrets.MODEL_API_KEY }}
+        run: |
+          read -ra models <<< "$MODELS"
+          ../venv/bin/python ci/probe_models.py "${models[@]}"
