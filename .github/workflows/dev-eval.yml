@@ -23,7 +23,7 @@
 #
 # With regrade = the id of an earlier run, the harness does not run: what it
 # delivered then is graded again, for instance because the judge had run out of
-# time.
+# time. The judge then answers without thinking first, if its model can.
 name: dev-eval
 
 on:
@@ -186,6 +186,9 @@ jobs:
             curl -fsS --retry 20 --retry-delay 1 --retry-connrefused -o /dev/null \
               http://127.0.0.1:8080/health
           else
+            # when only the judge uses the model: it answers one long prompt per
+            # task, and the kit gives it half an hour, too little for thinking too
+            if [ -n "$REGRADE" ]; then export EFFORT=off; fi
             entry/ci/serve_model.sh "$MODEL" "$HOME/model" "$QUANT"
           fi
 
