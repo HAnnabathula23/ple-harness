@@ -23,6 +23,7 @@ answers into text. They know no application by name.
 
 from __future__ import annotations
 
+import collections
 import html
 import json
 import posixpath
@@ -49,10 +50,15 @@ DETAILS = frozenset(
     "comments comment notes replies activities activity journals messages"
     " discussion".split()
 )
-# lists of settings, which their table shows in full
+# lists of settings and people, of which the names are enough
 SETTINGS = frozenset(
     "users user groups roles members statuses types priorities categories"
-    " versions locales tags calendars permissions".split()
+    " versions tags calendars permissions".split()
+)
+# lists that say nothing about a project
+NO_NEWS = frozenset(
+    "locales languages timezones time_zones themes icons fonts renderers"
+    " plugins extensions strategies auth_strategies".split()
 )
 # arguments that say how many records a list tool returns
 SIZES = ("limit", "page_size", "per_page", "pagesize", "max_results", "top")
@@ -66,11 +72,27 @@ TOTALS = ("total", "total_count", "total_available")
 COLUMNS = (
     "id", "uid", "key", "number", "code", "subject", "title", "name",
     "summary", "display_name", "displayname", "path", "folder", "location",
-    "status", "state", "type", "priority", "assignee", "author", "from",
-    "from_email", "sender", "to", "date", "timestamp", "start", "start_date",
-    "end", "due", "due_date", "login", "email",
+    "project", "project_name", "project_id", "status", "state", "type",
+    "priority", "assignee", "author", "from", "from_email", "sender", "to",
+    "date", "timestamp", "start", "end", "due", "due_date", "start_date",
+    "login", "email",
 )
 TITLES = ("subject", "title", "name", "summary", "display_name", "displayname")
+# fields that hold a text; the start of the first one gets the last column
+TEXTS = (
+    "description", "snippet", "preview", "body", "content", "text", "comment",
+    "message", "notes", "note",
+)
+# who wrote a comment, and when
+WHO = (
+    "author_name", "author", "user_name", "username", "user", "created_by",
+    "sender", "from", "name", "author_email", "email",
+)
+WHEN = (
+    "created_at", "created", "created_on", "date", "timestamp", "time",
+    "updated_at",
+)
+WORD = re.compile(r"\d+(?:[.,]\d+)*|[^\W\d_]+")
 
 
 def split_name(name: str) -> tuple[str, str, str]:
@@ -97,7 +119,7 @@ def runs_code(tool: dict[str, Any]) -> bool:
 
 
 def settings(tool: dict[str, Any]) -> bool:
-  """Whether a list tool lists settings, whose records need no reading."""
+  """Whether a tool lists settings or people, whose names are enough."""
   return split_name(tool["name"])[2] in SETTINGS
 
 
@@ -161,7 +183,9 @@ def list_arguments(tool: dict[str, Any]) -> dict[str, Any] | None:
   """
   _, verb, noun = split_name(tool["name"])
   props, required, _ = arguments(tool)
-  if verb not in ("list", "browse") or noun in DETAILS or changes(tool):
+  if verb not in ("list", "browse") or changes(tool):
+    return None
+  if noun in DETAILS or noun in NO_NEWS:
     return None
   if required == ["path"]:
     return {"path": "/"}
@@ -266,15 +290,45 @@ def short(value: Any, width: int = 90) -> str:
   return text if len(text) <= width else text[: width - 3] + "..."
 
 
+def fields(record: dict[str, Any], names: tuple[str, ...]) -> str:
+  """Returns the first of the named fields that says something, in short."""
+  keys = {str(k).lower(): k for k in record}
+  return next(
+      (s for k in names if k in keys and (s := short(record[keys[k]]))), ""
+  )
+
+
+def title(record: dict[str, Any]) -> str:
+  """What a record is called, or else what identifies it."""
+  return fields(record, (*TITLES, "login", "email", "path", "key", "id"))
+
+
+def about(record: dict[str, Any], width: int = 120) -> str:
+  """The start of a record's own text, on one line."""
+  keys = {str(k).lower(): k for k in record}
+  for k in TEXTS:
+    value = record.get(keys.get(k))
+    text = short(untagged(value) if isinstance(value, str) else value, width)
+    if text:
+      return text
+  return ""
+
+
 def table(
-    records: list[dict[str, Any]], numbered: bool = False, first: str = ""
+    records: list[dict[str, Any]],
+    numbers: list[int] | None = None,
+    first: str = "",
+    names: tuple[str, ...] = (),
+    width: int = 160,
 ) -> list[str]:
   """Lists records one per line, after a line that names the columns.
 
   Args:
     records: The records, all of one kind.
-    numbered: Whether to put a running number in front.
+    numbers: A number for each, to put in front.
     first: A field that must have a column, such as the one a tool asks for.
+    names: The fields that get a column; default those of COLUMNS.
+    width: Characters shown of a record's text, in the last column.
 
   Returns:
     The lines. Fields that are the same in all of several records stand in the
@@ -284,18 +338,19 @@ def table(
   for r in records:
     for k in r:
       keys.setdefault(str(k).lower(), k)
-  names = [k for k in COLUMNS if k in keys]
-  if first.lower() in keys and first.lower() not in names:
-    names.insert(0, first.lower())
-  if not set(names) & set(TITLES):
-    names += [
+  shown = [k for k in names or COLUMNS if k in keys]
+  if first.lower() in keys and first.lower() not in shown:
+    shown.insert(0, first.lower())
+  if not names and not set(shown) & set(TITLES):
+    shown += [
         k
         for k in keys
-        if k not in names
+        if k not in shown
+        and k not in TEXTS
         and all(len(str(r.get(keys[k]) or "")) <= 90 for r in records)
     ]
   columns, same = [], []
-  for k in names:
+  for k in shown:
     cells = {short(r.get(keys[k])) for r in records}
     if cells == {""}:
       continue
@@ -303,16 +358,30 @@ def table(
       same.append(f"{k} {cells.pop()}")
     else:
       columns.append(k)
-  columns = columns[:7]
-  head = " | ".join((["n"] if numbered else []) + columns)
+  columns = columns[:8]
+  texts = [about(r, width) for r in records]
+  head = " | ".join(
+      (["n"] if numbers else []) + columns + (["text"] if any(texts) else [])
+  )
   if same:
     head += f" (all: {', '.join(same[:4])})"
-  return [head] + [
-      " | ".join(
-          ([str(n)] if numbered else []) + [short(r.get(keys[k])) for k in columns]
-      )
-      for n, r in enumerate(records, 1)
-  ]
+  lines = [head]
+  for n, (r, text) in enumerate(zip(records, texts)):
+    cells = [str(numbers[n])] if numbers else []
+    cells += [short(r.get(keys[k])) for k in columns]
+    lines.append(" | ".join(cells + ([text] if text else [])))
+  return lines
+
+
+def by_name(records: list[dict[str, Any]], limit: int = 500) -> str:
+  """Lists records on one line, by name only."""
+  out, used = [], 0
+  for n, name in enumerate(map(title, records)):
+    used += len(name) + 2
+    if used > limit:
+      return f"{', '.join(out)} ... and {len(records) - n} more"
+    out.append(name)
+  return ", ".join(out)
 
 
 def untagged(text: str) -> str:
@@ -351,6 +420,99 @@ def record_text(record: Any) -> str:
     else:
       brief.append(f"{key}: {text}")
   return "\n".join(brief) + "".join(f"\n\n{t}" for t in long)
+
+
+def main_text(data: Any) -> str:
+  """Returns the longest text in a record, such as a page's content."""
+  if isinstance(data, str):
+    return untagged(data)
+  if isinstance(data, dict):
+    data = list(data.values())
+  if not isinstance(data, list):
+    return ""
+  return max(map(main_text, data), key=len, default="")
+
+
+def with_text(record: dict[str, Any], data: Any) -> dict[str, Any]:
+  """Adds the text found by reading a record, if its list left that out."""
+  if about(record):
+    return record
+  text = main_text(data)
+  # a date, a path or the title once more is no text
+  if text in record.values() or len(re.findall(r"[^\W\d_]{3,}", text)) < 3:
+    return record
+  return {**record, "text": text}
+
+
+def remark(on: str, detail: dict[str, Any]) -> dict[str, str]:
+  """What a comment is about, who wrote it and when, and all that it says."""
+  keys = {str(k).lower(): k for k in detail}
+  said = (main_text(detail[keys[k]]) for k in TEXTS if k in keys)
+  return {
+      "on": on,
+      "by": fields(detail, WHO),
+      "date": fields(detail, WHEN),
+      "text": " ".join((next(filter(None, said), "") or main_text(detail)).split()),
+  }
+
+
+def words(text: str) -> collections.Counter[str]:
+  """Counts the words and numbers of a text; 1,200.50 is the same as 1200.5."""
+  found: collections.Counter[str] = collections.Counter()
+  for word, times in collections.Counter(WORD.findall(text.lower())).items():
+    if word[0].isdigit():
+      word = word.replace(",", "")
+      if word.count(".") == 1:
+        word = word.rstrip("0").rstrip(".")
+      word = re.sub(r"^0+(?=\d)", "", word)
+    found[word] += times
+  return found
+
+
+def copy_of(
+    mine: collections.Counter[str],
+    documents: dict[str, collections.Counter[str]],
+) -> str | None:
+  """Finds the project file whose text a record repeats.
+
+  An application shows a document in a layout of its own, so that the lines
+  differ, but nearly all of its words are the document's and the other way
+  round.
+
+  Args:
+    mine: The words() of the record's text.
+    documents: Those of the project files, by path.
+
+  Returns:
+    The file's path, or None.
+  """
+  best, found = 0.0, None
+  for path, theirs in documents.items():
+    both = len(mine.keys() & theirs.keys())
+    if both >= 27 and both >= 0.9 * len(mine) and both >= 0.7 * len(theirs):
+      alike = both / len(mine.keys() | theirs.keys())
+      if alike > best:
+        best, found = alike, path
+  return found
+
+
+def only_here(
+    mine: collections.Counter[str], theirs: collections.Counter[str]
+) -> list[str]:
+  """What a repeated text has that the file lacks: numbers, then words.
+
+  A number counts if it stands there more often than in the file: a limit that
+  was changed to a value that the file has elsewhere is a difference too. Two
+  words of the file that lost the space between them are none.
+  """
+  numbers = [w for w in mine if w[0].isdigit() and mine[w] > theirs[w]]
+  return numbers + [
+      w
+      for w in mine
+      if not w[0].isdigit()
+      and w not in theirs
+      and not any(w[:n] in theirs and w[n:] in theirs for n in range(1, len(w)))
+  ]
 
 
 def reader(
@@ -424,27 +586,46 @@ def is_folder(record: dict[str, Any]) -> bool:
   )
 
 
+def with_paths(
+    records: list[dict[str, Any]], folder: str
+) -> list[dict[str, Any]]:
+  """Gives each record of a folder's list its whole path.
+
+  Some tools answer with names only, which the same tool does not find unless
+  the folders above them come first.
+  """
+  out = []
+  for r in records:
+    path = str(r.get("path") or r.get("name") or "")
+    if path:
+      if "/" not in path:
+        path = posixpath.join(folder, path)
+      out.append({**r, "path": path})
+  return out
+
+
 def not_on_disk(
-    records: list[dict[str, Any]], names: set[str]
+    records: list[dict[str, Any]], paths: list[str]
 ) -> list[dict[str, Any]] | None:
   """Of a list of files, those that the project folders do not have.
 
   Args:
     records: What a list tool listed.
-    names: The names of the files in the project folders, in lower case.
+    paths: The files in the project folders.
 
   Returns:
     The files, or None if most of the records are no files there: then it is a
     list of something else.
   """
-  other = [
-      r
-      for r in records
-      if posixpath.basename(
-          str(r.get("path") or r.get("name") or "").rstrip("/")
-      ).lower()
-      not in names
-  ]
+  split = [p.lower().split("/") for p in paths]
+  files = {parts[-1] for parts in split}
+  folders = {name for parts in split for name in parts[:-1] if name}
+  other = []
+  for r in records:
+    path = str(r.get("path") or r.get("name") or "").rstrip("/")
+    name = posixpath.basename(path).lower()
+    if name not in (folders if is_folder(r) else files):
+      other.append(r)
   return other if records and len(other) * 2 < len(records) else None
 
 

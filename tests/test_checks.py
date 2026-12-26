@@ -24,6 +24,7 @@ import engtools  # noqa: E402
 import harness  # noqa: E402
 import taskbridge  # noqa: E402
 from test_engtools import make_pdf  # noqa: E402
+from test_safety import Session, in_folder, write  # noqa: E402
 
 
 def archive(**files) -> bytes:
@@ -313,6 +314,23 @@ def test_audit_guard():
     assert not os.path.exists(d + "/keep")
     assert sh(harness.Agent.guard([], True) + "\n"
               + harness.Agent.guard([], False)) == ""
+
+
+@in_folder
+async def test_every_file_is_known(d):
+  for n in range(360):
+    write(f"{d}/in/{n:03d}.txt", "The limit is 480 A.\n" * (n == 359))
+  agent = harness.Agent(Session(d))
+  shown = await agent.probe()
+  assert "/in/349.txt" in shown and "/in/350.txt" not in shown, shown[-300:]
+  assert "(10 more; list them" in shown
+  paths = [path for _, path in agent.inventory]
+  assert len(paths) == len(set(paths)) == 360 and f"{d}/in/359.txt" in paths
+  files, harness.INDEX_FILES = harness.INDEX_FILES, 400
+  try:
+    assert "359.txt" in await agent.search_documents("480 A")
+  finally:
+    harness.INDEX_FILES = files
 
 
 if __name__ == "__main__":

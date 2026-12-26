@@ -20,7 +20,8 @@ import apps  # noqa: E402
 import harness  # noqa: E402
 import taskbridge  # noqa: E402
 from PIL import Image  # noqa: E402
-from test_safety import Session, in_folder, read, reply, scripted  # noqa: E402
+from test_safety import (  # noqa: E402
+    Session, in_folder, read, reply, scripted, write)
 
 URL = "http://127.0.0.1:8000/mcp/"
 NUMBER, TEXT = {"type": "integer"}, {"type": "string"}
@@ -289,12 +290,21 @@ async def test_survey(d):
   assert "<task_applications" in first, first
   lines = first.splitlines()
   assert f"apps__wiki_mcp_list_pages: 3 records, as text in {d}/records/" in first
-  assert "n | id | title | path" in lines and "3 | 43 | Page 3 | site/p3" in lines
+  # with the start of each text, which the list itself did not have
+  assert "n | id | title | path | text" in lines, first
+  assert "3 | 43 | Page 3 | site/p3 | # Rules The limit of page 43 is 480 A." in lines
   # both pages of the tracker's list, with what is the same in all of them
-  assert "n | id | subject | type (all: status Open)" in lines, first
-  assert "3 | 9 | Close RFI-4 | Task" in lines
-  assert "1 | Task" in lines and "1 | <m1@x> | Note 1" in lines, first
+  assert "n | id | subject | type | text (all: status Open)" in lines, first
+  assert "3 | 9 | Close RFI-4 | Task | Hold point: witness test." in lines
+  assert "1 | <m1@x> | Note 1 | Subject: Note Hold the pour." in " ".join(
+      line.replace(" | pm@x.example | me@x.example", "") for line in lines), first
+  assert "apps__tracker_mcp_list_types: 2 records: Task, Milestone" in lines
   assert "store_list_files: 1 records, files that the project folders" in first
+  # what people wrote about a page stands in front, with the page's title
+  told = lines.index("Page 3 | Rae | Use 400 A & not 480 A")
+  assert lines[told - 2].startswith("apps__wiki_mcp_list_comments: 1 records")
+  assert lines[told - 1] == "on | by | text"
+  assert told < lines.index("n | id | title | path | text")
   assert "logs" not in first.split("<task_applications")[1]
   # only tools that list or read were called before the agent's own calls
   names = [n for n, _ in session.called]
@@ -304,7 +314,8 @@ async def test_survey(d):
   # the full records are files, and one search covers them
   page = read(f"{d}/records/wiki_mcp_list_pages/3.txt")
   assert "The limit of page 43 is 480 A." in page
-  assert "[wiki_mcp_list_comments]" in page and "Use 400 A & not 480 A" in page
+  notes = read(f"{d}/records/wiki_mcp_list_comments/1.txt")
+  assert notes == "Page 3 | Rae | Use 400 A & not 480 A\n", notes
   found = sent[1][-1]["content"]
   for text in ("Use 400 A & not", "Hold the pour.", "Hold point: witness"):
     assert text in found, (text, found)
@@ -314,15 +325,90 @@ async def test_survey(d):
   assert '- send_email {"to": "pm@x", "body": "400 A"} -> sent' in check, check
 
 
+RULES = """Feeder protection rules, revision 3, effective 1 March 2026.
+Every recloser at a point of interconnection trips within 0.16 s below 0.45 per
+unit voltage and within 2.0 s below 0.70 per unit. The phase pickup is 480 A and
+the ground pickup 120 A. Reclosing waits 300 s after voltage and frequency have
+returned to normal. The site owner tests each setting before energization, and
+the utility keeps the signed record with the settings sheet for ten years."""
+
+
+@in_folder
+async def test_survey_tells_copies_from_news(d):
+  os.makedirs(f"{d}/in")
+  write(f"{d}/in/Feeder_Rules.txt", RULES)
+  write(f"{d}/in/Log.txt", "Site log. Nothing to report on Monday or Tuesday.")
+  session = Gateway(d)
+  titles = ["Feeder Rules", "Feeder Rules (field copy)", "Outage plan"]
+  told = ["Governs all feeders", "", "Who switches what"]
+  texts = [
+      "# Feeder Rules\n\n" + RULES.replace("\n", "\n\n").replace("rules, ", "rules "),
+      f"<p>{RULES.replace('480 A', '300 A')}</p><p>DRAFT</p>",
+      "The crew opens switch 12 first.",
+  ]
+  session.tools = [t for t in TOOLS if t["name"].startswith("wiki")] + [
+      tool("wiki_mcp_list_users"), tool("wiki_mcp_list_locales")]
+  answers = {
+      "wiki_mcp_list_pages": lambda a: {"pages": [
+          {"id": n, "title": t, "path": f"p{n}", "description": told[n]}
+          for n, t in enumerate(titles)]},
+      "wiki_mcp_get_page": lambda a: {"page": {
+          "id": a["id"], "title": titles[a["id"]], "content": texts[a["id"]]}},
+      "wiki_mcp_list_comments": lambda a: {"comments": [
+          {"id": 5, "author_name": "Rae", "created_at": "2026-04-01",
+           "content": "The recloser was\nreplaced on site."}
+      ] if a["path"] == "p0" else []},
+      "wiki_mcp_list_users": lambda a: {
+          "users": [{"id": n, "name": f"User {n}"} for n in range(90)]},
+  }
+  session.answer = lambda name, args: {
+      "structuredContent": answers[name](args.get("request", args))}
+  agent = await connected(session)
+  agent.inventory = [(400, f"{d}/in/Feeder_Rules.txt"), (50, f"{d}/in/Log.txt")]
+  kept, harness.APP_RECORDS = harness.APP_RECORDS, f"{d}/records"
+  try:
+    text = await agent.survey_apps()
+  finally:
+    harness.APP_RECORDS = kept
+  blocks = [b.splitlines() for b in text.split("\n\n")]
+  # first what no file says: the comment, then the page that is new
+  assert blocks[0] == [
+      "apps__wiki_mcp_list_comments: 1 records, in no project file, in full in"
+      f" {d}/records/wiki_mcp_list_comments/1.txt", "on | by | date | text",
+      "Feeder Rules | Rae | 2026-04-01 | The recloser was replaced on site."], text
+  assert blocks[1] == [
+      "apps__wiki_mcp_list_pages: 3 records, 2 of them with the text of a project"
+      f" file, the others as text in {d}/records/wiki_mcp_list_pages/<n>.txt",
+      "n | id | title | path | text", "3 | 2 | Outage plan | p2 | Who switches what"
+  ], text
+  assert blocks[2][0] == "People and settings, by name only:"
+  assert blocks[2][1].startswith("apps__wiki_mcp_list_users: 90 records: User 0,")
+  assert blocks[2][1].endswith("more") and len(blocks[2][1]) < 600, blocks[2]
+  # a copy is named with what it adds, and one that differs says how, and first
+  assert blocks[3] == [
+      "apps__wiki_mcp_list_pages: 2 records have the text of a project file",
+      f"Feeder Rules (field copy) | not in {d}/in/Feeder_Rules.txt: 300, draft",
+      "Feeder Rules | Governs all feeders"], blocks[3]
+  assert not any(n == "wiki_mcp_list_locales" for n, _ in session.called)
+  # only what is new is kept as a file and searched beside the project's files
+  assert os.listdir(f"{d}/records/wiki_mcp_list_pages") == ["3.txt"]
+  assert len(agent.index.docs) == 4, list(agent.index.docs)
+  found = agent.index.search("replaced|switch 12|480 A")
+  assert found.count("480 A") == 1 and "Feeder Rules | Rae" in found, found
+  assert "opens switch 12" in found
+
+
 @in_folder
 async def test_survey_of_folders(d):
   tree = {"": ["/Plans", "/Mail", "/notes.txt"], "/Plans": ["/Plans/Old", "/Plans/a.pdf"],
           "/Plans/Old": ["/Plans/Old/b.pdf", "/Plans"], "/Mail": []}
 
+  names_only = False
+
   def listed(path):
     return {"structuredContent": {"files": [
-        {"name": os.path.basename(p), "path": p,
-         "type": "folder" if p in tree else "file"} for p in tree[path]]}}
+        {"name": os.path.basename(p), "type": "folder" if p in tree else "file",
+         **({} if names_only else {"path": p})} for p in tree[path]]}}
 
   async def survey(on_disk, limit=100):
     session = Gateway(d)
@@ -354,6 +440,14 @@ async def test_survey_of_folders(d):
   # a store with too many folders is listed as far as it was looked into
   said, called = await survey([], 2)
   assert len(called) == 3 and "/Plans/Old" in said and "b.pdf" not in said, said
+  # some tools answer with names only, but want the folders above them
+  names_only = True
+  tree = {"": ["Firm", "a.eml"], "Firm": ["Firm/QA"], "Firm/QA": ["Firm/QA/b.pdf"]}
+  said, called = await survey([])
+  assert [a["request"].get("path") for _, a in called] == [None, "Firm", "Firm/QA"]
+  assert "Firm/QA/b.pdf" in said and "2 records" in said, said
+  said, _ = await survey(["Firm/QA/B.pdf", "a.eml"])
+  assert said.endswith("2 records, files that the project folders have too"), said
 
 
 @in_folder
@@ -476,6 +570,22 @@ def test_pages_of_a_list():
   # a server that names the same page again does not hold the harness up
   assert after(jobs, {"offset": 2}, {"next_offset": 2}, 9, 18) is None
   assert after(tool("list_jobs"), {}, {"total": 9}, 3, 3) is None
+
+
+def test_copies_of_files():
+  files = {"a": apps.words(RULES), "b": apps.words("nothing alike " * 9)}
+  assert apps.words("1,200.50 0198 0.50 100.0") == apps.words("1200.5 198 .5 0.5 100"
+                                                              ) - apps.words("5")
+  assert apps.copy_of(apps.words(RULES.upper()), files) == "a"
+  assert apps.copy_of(apps.words(RULES[:200]), files) is None  # an excerpt
+  assert apps.copy_of(apps.words(RULES + " ".join(map(chr, range(97, 123)))), files
+                      ) is None  # with a new section
+  assert apps.copy_of(apps.words(""), files) is None
+  # a value that the file has too, but elsewhere, and two words run together
+  other = apps.words(RULES.replace("300 s", "120 s").replace("each setting",
+                                                             "eachsetting"))
+  assert apps.copy_of(other, files) == "a"
+  assert apps.only_here(other, files["a"]) == ["120"]
 
 
 def test_answers_as_text():

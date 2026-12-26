@@ -59,6 +59,10 @@ class Session:
     return {"ok": True, "size": len(data), "truncated": False,
             "content_b64": base64.b64encode(data).decode()}
 
+  async def read_file(self, path):
+    with open(path, "rb") as f:
+      return f.read()
+
 
 async def closing(test):
   try:

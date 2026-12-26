@@ -51,7 +51,8 @@ ple-harness additions (each can be switched off for ablations):
 - `SWEEP` (default `1`): before the first model call, list the lines by which
   one project document changes what another requires.
 - `APP_SURVEY` (default `1`): before the first model call, list what the
-  task's own applications hold, and make the text of every record searchable.
+  task's own applications hold, and make the text of every record that no
+  project file repeats searchable.
 - `DRAFT_AT` (default `0.4`, `0` for never): the share of the time after which
   an agent without any deliverable has to write a first version, in a new
   conversation that holds only the task and its notes. `LAST_CALL` (default
@@ -213,14 +214,15 @@ APP_CALL_SEC = 600
 # limits of the survey of what the applications hold: its time, that of one
 # call, the lists asked for, the records of one list and of all that are read,
 # and the characters of the lists that the agent is shown
-SURVEY_SEC = 240
+SURVEY_SEC = 360
 SURVEY_CALL_SEC = 30
-SURVEY_AT_ONCE = 4  # calls that run together; the evaluator allows 8
+SURVEY_AT_ONCE = 6  # calls that run together; the evaluator allows 8
 SURVEY_LISTS = 40
 SURVEY_ROWS = 200
 SURVEY_FOLDERS = 100
 SURVEY_RECORDS = 400
-SURVEY_CHARS = min(16_000, COMPACT_AT_TOKENS // 5)
+SURVEY_CHARS = min(20_000, COMPACT_AT_TOKENS // 5)
+SURVEY_COMMENT_CHARS = 400  # shown of each comment
 APP_RECORDS = "/tmp/app_records"  # one text file per record goes there
 # where answers of the applications go that are no text or too long to show
 APP_RESULTS = "/tmp/app_results"
@@ -402,8 +404,9 @@ OVERVIEW = """
 APPS_NOTE = """
 
 <task_applications note="what the task's own applications held at the start, listed by the harness. This is part of \
-the project's record, and most of it is in no project file. Where a list names a folder, each record's full text is \
-there; search_documents covers these texts too. To change a record, use the application's own tools">
+the project's record: a comment or an entry here may change what a project file says. Where a list names a folder, each \
+record's full text is there; search_documents covers these texts too. To change a record, use the application's own \
+tools">
 {lists}
 </task_applications>"""
 
@@ -621,7 +624,32 @@ Your notes:
 {steps}
 Go on from there: look at the files that exist, write what is missing, check it, and then give your final report."""
 
-PROBE_SCRIPT = r"""
+# files(): the files of a folder with their sizes; roots(): the folders that may
+# hold the project, each once
+FILES_SCRIPT = r"""
+files() {
+  if find / -maxdepth 0 -printf '' >/dev/null 2>&1; then
+    find "$1" -xdev \( -name .git -o -name node_modules -o -name __pycache__ -o -name .apps_data \
+      -o -path /app/tools \) -prune -o -type f -printf '%s\t%p\n' 2>/dev/null
+  else
+    find "$1" -xdev \( -name .git -o -name node_modules -o -name __pycache__ -o -name .apps_data \
+      -o -path /app/tools \) -prune -o -type f -print 2>/dev/null
+  fi
+}
+roots() {
+  seen=""
+  for root in "$(pwd)" /app /filesystem /workdir /workspace /data /output; do
+    [ -d "$root" ] || continue
+    real=$(cd "$root" && pwd -P)
+    case " $seen " in *" $real "*) continue;; esac
+    seen="$seen $real"
+    echo "$root"
+  done
+}
+"""
+
+PROBE_SCRIPT = (
+    r"""
 set +e
 echo "EPOCH=$(date +%s)"
 touch /tmp/.harness_t0 2>/dev/null
@@ -643,21 +671,10 @@ have = [m for m in mods if importlib.util.find_spec(m)]
 print("python", sys.version.split()[0], "modules:", " ".join(have) or "(none of the usual)")
 PY
 fi
-files() {
-  if find / -maxdepth 0 -printf '' >/dev/null 2>&1; then
-    find "$1" -xdev \( -name .git -o -name node_modules -o -name __pycache__ -o -name .apps_data \
-      -o -path /app/tools \) -prune -o -type f -printf '%s\t%p\n' 2>/dev/null
-  else
-    find "$1" -xdev \( -name .git -o -name node_modules -o -name __pycache__ -o -name .apps_data \
-      -o -path /app/tools \) -prune -o -type f -print 2>/dev/null
-  fi
-}
-seen=""
-for root in "$(pwd)" /app /filesystem /workdir /workspace /data /output; do
-  [ -d "$root" ] || continue
-  real=$(cd "$root" && pwd -P)
-  case " $seen " in *" $real "*) continue;; esac
-  seen="$seen $real"
+"""
+    + FILES_SCRIPT
+    + r"""
+roots | while IFS= read -r root; do
   total=$(files "$root" | wc -l | tr -d ' ')
   echo
   echo "== files under $root ($total; size in bytes, then path)"
@@ -665,6 +682,12 @@ for root in "$(pwd)" /app /filesystem /workdir /workspace /data /output; do
   [ "$total" -gt 350 ] && echo "... ($((total - 350)) more; list them with find)"
 done
 [ -d /app/tools ] && echo && echo "(/app/tools holds the task applications' internals; use the task's own tools)"
+"""
+)
+# the whole list, when the probe had to cut one: an answer holds 100 KB
+ALL_FILES = "/tmp/.harness_files"
+ALL_FILES_SCRIPT = f"""{FILES_SCRIPT}
+roots | while IFS= read -r root; do files "$root"; done | head -n 20000 > {ALL_FILES}
 """
 
 MCP_FILES = """ Where one of them takes a file's \
@@ -1757,7 +1780,8 @@ class Agent:
     self.app_files = 0  # answers of applications kept as files
     self.app_calls: list[str] = []  # calls that may have changed something
     self.app_heads: list[str] = []  # what the applications hold, list by list
-    self.app_records: list[tuple[str, str]] = []  # (path, text) of each record
+    self.app_records: list[tuple[str, str]] = []  # (path, text) of the new ones
+    self.app_read = 0  # how many records of the applications were read
     self.index: checks.DocIndex | None = None
     self.not_indexed: list[str] = []
     self.gated = False  # whether the file gate has been used
@@ -2052,10 +2076,20 @@ class Agent:
       await self.session.log(f"probe failed: {exc}")
       return ""
     output = result.get("output") or ""
-    # without GNU find the listing has no sizes: 1 stands for "unknown"
+    listed = output
+    if re.search(r"^\.\.\. \(\d+ more; list them", output, re.M):
+      try:
+        await self.session.exec(ALL_FILES_SCRIPT, 90)
+        data = await self.session.read_file(ALL_FILES)
+        listed += "\n" + data.decode(errors="replace")
+      except (taskbridge.TaskError, ValueError) as exc:
+        await self.session.log(f"only the first files are known: {exc}")
+    # without GNU find the listing has no sizes: 1 stands for "unknown". One
+    # folder may lie in another, so a file can come twice.
+    found = re.findall(r"^(?:(\d+)\t)?(/.+)$", listed, re.M)
     self.inventory = [
-        (int(size or 1), path)
-        for size, path in re.findall(r"^(?:(\d+)\t)?(/.+)$", output, re.M)
+        (size, path)
+        for path, size in {path: int(size or 1) for size, path in found}.items()
     ]
     m = re.search(r"^EPOCH=(\d+)$", output, re.M)
     if m:
@@ -2897,8 +2931,6 @@ changed "$(pwd)" /app /filesystem /workdir /workspace /data /output
         self.not_indexed.append(path)
         continue
       self.index.add(path, text)
-    for path, text in self.app_records:
-      self.index.add(path, text)
     await self.session.log(
         f"indexed {len(self.index.docs)} documents in"
         f" {time.monotonic() - started:.0f} s; {len(self.not_indexed)} left out"
@@ -3268,18 +3300,27 @@ changed "$(pwd)" /app /filesystem /workdir /workspace /data /output
   async def survey_apps(self) -> str:
     """Lists what the task's applications hold, and reads their records.
 
-    An agent that only looks at the files misses what a wiki page or a work
-    package says. Each record's text goes to a file in the task container and
-    into the index of search_documents, so that one search covers everything.
-    Only tools that list or read are called.
+    An agent that only looks at the files misses what a wiki page, a comment or
+    a work package says. Each record's text goes to a file in the task container
+    and into the index of search_documents, so that one search covers
+    everything. A record with the text of a project file is only named, with
+    what it says that the file does not. Only tools that list or read are
+    called.
 
     Returns:
       The lists, for the first prompt, or "" if there are none.
     """
+    await self.safely(self.build_index(), None)
+    if self.index is None:
+      self.index = checks.DocIndex()
+    known = {
+        path: apps.words(" ".join(text for _, text in lines))
+        for path, lines in self.index.docs.items()
+    }
     began = time.monotonic()
     end = began + SURVEY_SEC
-    disk = {posixpath.basename(p).lower() for _, p in self.inventory}
-    lists, blocks = [], []
+    disk = [path for _, path in self.inventory]
+    lists = []
     for name, (server, t) in self.mcp.items():
       args = apps.list_arguments(t)
       if args is None or len(lists) >= SURVEY_LISTS or time.monotonic() > end:
@@ -3291,33 +3332,85 @@ changed "$(pwd)" /app /filesystem /workdir /workspace /data /output
         )
       if records:
         lists.append((name, server, t, records))
+    new, people, copies = [], [], []
+    comments: dict[str, list[dict[str, str]]] = {}
     # the short lists first: if time runs out, more kinds of records are read
     for name, server, t, records in sorted(lists, key=lambda e: len(e[3])):
-      head = f"{name}: {len(records)} records"
+      more = "+" if len(records) >= SURVEY_ROWS else ""
+      head = f"{name}: {len(records)}{more} records"
+      if apps.settings(t):
+        people.append(f"{head}: {apps.by_name(records)}")
+        continue
       other = apps.not_on_disk(records, disk)
       if other is not None:
         head += ", files that the project folders have too"
-        blocks.append(
-            [f"{head}, except these {len(other)}"] + apps.table(other)
-            if other
-            else [head]
-        )
+        if other:
+          new.append(
+              [f"{head}, except these {len(other)}"] + apps.table(other)
+          )
+        else:
+          copies.append([head])
         continue
-      folder = await self.app_texts(server, t, records, end)
-      if folder:
-        head += f", as text in {folder}/<n>.txt"
-        if time.monotonic() > end:
-          head += " (time ran out: read the ones you need with the tools)"
       read = apps.reader(t, server.tools)
-      blocks.append(
-          [head] + apps.table(records, bool(folder), read[1] if read else "")
+      first = read[1] if read else ""
+      entries = await self.read_records(server, t, records, end)
+      if entries is None:  # the list itself says all there is
+        new.append([head] + apps.table(records, first=first))
+        continue
+      shown = dict(enumerate(records, 1))  # those that no file repeats
+      texts, same = {}, []
+      for n, (data, details) in enumerate(entries, 1):
+        title = apps.title(records[n - 1])
+        for tool_, detail in details:
+          comments.setdefault(tool_, []).append(apps.remark(title, detail))
+        mine = apps.words(apps.main_text(data))
+        path = apps.copy_of(mine, known)
+        if path is None:
+          shown[n] = apps.with_text(records[n - 1], data)
+          texts[n] = apps.record_text(data)
+          continue
+        del shown[n]
+        extra = apps.only_here(mine, known[path] + apps.words(path + title))
+        about = apps.about(records[n - 1])
+        if extra:
+          extra = f"not in {path}: {', '.join(extra[:12])}"
+        if extra or about:
+          same.append((not extra, " | ".join(filter(None, (title, extra, about)))))
+      count = len(entries) - len(texts)
+      if count:
+        copies.append(
+            [f"{name}: {count} records have the text of a project file"]
+            + [line for _, line in sorted(same, key=lambda e: e[0])]
+        )
+        head += f", {count} of them with the text of a project file"
+      if shown:
+        folder = await self.keep_records(t["name"], texts)
+        if folder:
+          head += f",{' the others' if count else ''} as text in {folder}/<n>.txt"
+        if folder and time.monotonic() > end:
+          head += " (time ran out: read the ones you need with the tools)"
+        new.append(
+            [head] + apps.table([*shown.values()], [*shown] if folder else None, first)
+        )
+    for tool_, said in comments.items():
+      text = "\n".join(" | ".join(filter(None, c.values())) for c in said)
+      folder = await self.keep_records(tool_, {1: text})
+      head = f"{self.mcp_name(tool_)}: {len(said)} records, in no project file"
+      new.insert(
+          0,
+          [head + (f", in full in {folder}/1.txt" if folder else "")]
+          + apps.table(said, None, "", ("on", "by", "date"), SURVEY_COMMENT_CHARS),
       )
-    self.app_heads = [block[0] for block in blocks]
+    if people:
+      people.insert(0, "People and settings, by name only:")
+    for path, text in self.app_records:
+      self.index.add(path, text)
+    self.app_heads = [block[0] for block in new + copies]
     await self.session.log(
-        f"applications: {len(blocks)} lists, {len(self.app_records)} records"
-        f" read in {time.monotonic() - began:.0f} s"
+        f"applications: {len(lists)} lists, {len(self.app_records)} texts that"
+        f" no file has, read in {time.monotonic() - began:.0f} s"
     )
-    return apps.fit(blocks, SURVEY_CHARS)
+    return apps.fit([*new, *([people] if people else []), *copies], SURVEY_CHARS)
 
   async def survey_call(
       self, server: MCPServer, t: dict[str, Any], args: dict[str, Any],
@@ -3378,17 +3471,19 @@ changed "$(pwd)" /app /filesystem /workdir /workspace /data /output
 
     async def inside(path: str) -> list[dict[str, Any]]:
       async with slots:
-        return await self.app_rows(server, t, {**args, argument: path}, end)
+        rows = await self.app_rows(server, t, {**args, argument: path}, end)
+        return apps.with_paths(rows, path)
 
+    records = apps.with_paths(records, str(args.get(argument) or ""))
     found: dict[str, dict[str, Any]] = {}
     looked: set[str] = set()
     while records and len(found) < SURVEY_ROWS:
       folders = {}
       for r in records:
-        path = str(r.get("path") or r.get("name") or "")
+        path = r["path"]
         if not apps.is_folder(r):
           found[path] = r
-        elif path and path not in looked:
+        elif path not in looked:
           folders[path] = r
       if len(looked) + len(folders) > SURVEY_FOLDERS:
         found.update(folders)
@@ -3401,46 +3496,59 @@ changed "$(pwd)" /app /filesystem /workdir /workspace /data /output
       records = [r for page in pages for r in page]
     return list(found.values())[:SURVEY_ROWS]
 
-  async def app_texts(
+  async def read_records(
       self, server: MCPServer, t: dict[str, Any],
       records: list[dict[str, Any]], end: float,
-  ) -> str:
-    """Reads the records of a list and writes each one to a text file.
+  ) -> list[tuple[Any, list[tuple[str, dict[str, Any]]]]] | None:
+    """Reads the records of a list, and what belongs to each, such as comments.
 
     Returns:
-      The folder of the files, or "" if the list itself says all there is.
+      For each record what its tool answered, or the record itself if there is
+      no such tool or no time left, and [(name of the tool that lists what
+      belongs to it, one entry)]. None if the list itself says all there is.
     """
     read = apps.reader(t, server.tools)
     more = apps.details(t, server.tools)
-    if apps.settings(t) or not (
+    if not (
         read or more or any(len(apps.record_text(r)) > 400 for r in records)
     ):
-      return ""
+      return None
     slots = asyncio.Semaphore(SURVEY_AT_ONCE)
 
-    async def text_of(record: dict[str, Any]) -> str:
+    async def one(record: dict[str, Any]) -> Any:
       async with slots:
-        text = apps.record_text(record)
-        if read:
-          value = apps.value_for(read[1], t, record)
-          result = value is not None and await self.survey_call(
-              server, read[0], {read[1]: value}, end
-          )
-          text = apps.record_text(apps.payload(result)) if result else text
-        for tool_, argument in more:
+        data, found = record, []
+        for tool_, argument in ([read] if read else []) + more:
           value = apps.value_for(argument, t, record)
-          result = value is not None and await self.survey_call(
-              server, tool_, {argument: value}, end
-          )
-          for detail in apps.rows(apps.payload(result)) if result else []:
-            text += f"\n\n[{tool_['name']}]\n{apps.record_text(detail)}"
-        return text
+          if value is None:
+            continue
+          result = await self.survey_call(server, tool_, {argument: value}, end)
+          if not result:
+            continue
+          answer = apps.payload(result)
+          if read and tool_ is read[0]:
+            data = answer
+          else:
+            found += [(tool_["name"], entry) for entry in apps.rows(answer)]
+        return data, found
 
-    room = SURVEY_RECORDS - len(self.app_records)
-    texts = await asyncio.gather(*map(text_of, records[: max(0, room)]))
-    folder = f"{APP_RECORDS}/{re.sub(r'[^A-Za-z0-9_-]', '_', t['name'])}"
+    room = SURVEY_RECORDS - self.app_read
+    self.app_read += min(len(records), room)
+    return await asyncio.gather(*map(one, records[: max(0, room)]))
+
+  async def keep_records(self, tool: str, texts: dict[int, str]) -> str:
+    """Writes the texts of an application's records to files, and keeps them.
+
+    Args:
+      tool: The tool that listed the records.
+      texts: The texts, by the number of the record in its list.
+
+    Returns:
+      The folder of the files, or "" if they could not be written.
+    """
+    folder = f"{APP_RECORDS}/{re.sub(r'[^A-Za-z0-9_-]', '_', tool)}"
     written = bool(texts)
-    for n, text in enumerate(texts, 1):
+    for n, text in texts.items():
       path = f"{folder}/{n}.txt"
       if written:
         try:
@@ -3449,9 +3557,7 @@ changed "$(pwd)" /app /filesystem /workdir /workspace /data /output
           await self.session.log(f"applications: {path} not written: {exc}")
           written = False
       # search_documents has every text, but may not name a file that is not there
-      self.app_records.append(
-          (path if written else f"{t['name']} record {n}", text)
-      )
+      self.app_records.append((path if written else f"{tool} record {n}", text))
     return folder if written else ""
 
   def find_mcp(self, query: str) -> str:
