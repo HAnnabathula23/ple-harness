@@ -259,6 +259,27 @@ def pptx_text(data: bytes) -> str:
   return "\n".join(out) or "(empty presentation)"
 
 
+def plain(data: bytes) -> str:
+  """Decodes a text file: UTF-8, UTF-16 with its mark, or else Windows-1252."""
+  if data[:2] in (b"\xff\xfe", b"\xfe\xff"):
+    return data.decode("utf-16", "replace")
+  text = data.decode("utf-8-sig", "replace")
+  bad = text.count("\ufffd")
+  # one damaged byte in a UTF-8 file does not make it another encoding
+  if bad and bad >= sum(c > "\x7f" for c in text) - bad:
+    return data.decode("cp1252", "replace")
+  return text
+
+
+def _mail_body(part: Any) -> str:
+  """Decodes one text part of an e-mail, whatever it says its charset is."""
+  raw = part.get_payload(decode=True) or b""
+  try:
+    return raw.decode(part.get_content_charset() or "ascii")
+  except (LookupError, UnicodeDecodeError):
+    return plain(raw)
+
+
 def eml_text(data: bytes) -> str:
   msg = email.message_from_bytes(data, policy=email.policy.default)
   out = [
@@ -279,7 +300,7 @@ def eml_text(data: bytes) -> str:
         "text/plain",
         "text/html",
     ):
-      body = part.get_content()
+      body = _mail_body(part)
       if part.get_content_type() == "text/html":
         body = re.sub(r"<[^>]+>", " ", body)
   out.append("")
@@ -390,7 +411,7 @@ def to_text(
         " pdf) if a converter is installed"
     )
   if kind in (".tsv", ".csv") or kind in TEXT_EXT or b"\0" not in data[:8192]:
-    text = data.decode("utf-8", "replace")
+    text = plain(data)
     if kind == ".json":
       try:
         text = json.dumps(json.loads(text), indent=1)[: len(text) * 2]

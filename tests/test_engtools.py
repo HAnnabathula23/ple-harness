@@ -130,6 +130,19 @@ def test_pages_parse():
   assert engtools.parse_pages("99", 10, 5) == []
 
 
+def test_text_encodings():
+  text = "90\u00b0 \u00b15"
+  for data in (text.encode(), text.encode("utf-8-sig"), text.encode("cp1252"),
+               text.encode("utf-16")):
+    assert engtools.to_text("a.csv", data) == text, data
+  # one damaged byte does not turn the rest into another encoding
+  assert engtools.to_text("a.txt", text.encode() + b"\xff").startswith(text)
+  mail = "Subject: Rev B\nContent-Type: text/plain{}\n\nUse 90\u00b0.\n"
+  for charset in ("", "; charset=foo-8", "; charset=utf-8"):
+    data = mail.format(charset).encode("latin-1")
+    assert "Use 90\u00b0." in engtools.to_text("m.eml", data), charset
+
+
 if __name__ == "__main__":
   for name, fn in list(globals().items()):
     if name.startswith("test_"):

@@ -262,6 +262,296 @@ async def test_auditor_always_answers(d):
     harness.RETRY_WAITS = waits
 
 
+def scripted(agent, steps: list, up: bool = False) -> list:
+  """Makes the agent's model calls take `steps`; returns what each was sent.
+
+  `up` is whether the endpoint answers a short question meanwhile.
+  """
+  sent = []
+
+  async def stream(messages, tool_choice, reserve, head=None, tools=None):
+    del tool_choice, reserve, head, tools
+    if messages and messages[0]["content"] == "Reply with the word ready.":
+      if up:
+        return reply("ready")
+      raise harness.StreamCut("overloaded")
+    sent.append(json.loads(json.dumps(messages)))
+    step = steps.pop(0)
+    if isinstance(step, Exception):
+      raise step
+    return step
+
+  agent.stream = stream
+  agent.verified = harness.VERIFY_ROUNDS  # the check round has its own tests
+  return sent
+
+
+@in_folder
+async def test_refused_conversation_goes_on(d):
+  session = Session(d)
+  agent = harness.Agent(session)
+  agent.note("add", "- governing load: 4.2 kPa")
+  refused = harness.StreamBadRequest("invalid function response turn")
+  sent = scripted(agent, [
+      reply("", ("bash", {"command": "sleep 1; mkdir -p output;"
+                                     " echo '{}' > output/a.json; echo wrote"})),
+      refused,
+      reply("Going on.", ("bash", {"command": "ls output"})),
+      refused,
+      reply("Done: output/a.json."),
+  ])
+  assert await agent.run() == "Done: output/a.json."
+  assert agent.restarts == 2 and [len(m) for m in sent] == [2, 4, 3, 5, 3]
+  first, second = sent[2][2]["content"], sent[4][2]["content"]
+  for text in (first, second):
+    assert f"{d}/output/a.json" in text and "4.2 kPa" in text, text
+  assert "[called bash with" in first and "wrote" in first, first
+  assert "called bash" not in second
+  # a third refusal, or one before any answer, is an error for the evaluator
+  scripted(agent, [refused])
+  for turns, restarts in ((1, 2), (0, 0)):
+    agent.turns, agent.restarts = turns, restarts
+    scripted(agent, [refused])
+    try:
+      await agent.loop()
+    except harness.StreamBadRequest:
+      continue
+    raise AssertionError("the refusal was hidden")
+
+
+@in_folder
+async def test_outages_are_waited_out(d):
+  waits = []
+
+  async def sleep(seconds):
+    waits.append(seconds)
+
+  real, asyncio.sleep = asyncio.sleep, sleep
+  try:
+    agent = harness.Agent(Session(d))
+    down = [harness.StreamCut("overloaded")] * 60
+    scripted(agent, down + [reply("Here again.")])
+    agent.turns = 1
+    assert (await agent.complete()).text == "Here again."
+    assert sum(waits) > 2 * 3600 - 600, sum(waits)
+    # before the first answer an error lets the evaluator run the task again
+    waits.clear()
+    scripted(agent, down[:])
+    agent.turns = 0
+    try:
+      await agent.complete()
+    except harness.StreamCut:
+      assert 1800 <= sum(waits) < 2100, sum(waits)
+    else:
+      raise AssertionError("it never gave up")
+  finally:
+    asyncio.sleep = real
+
+
+@in_folder
+async def test_stuck_conversation_goes_on(d):
+  waits = []
+
+  async def sleep(seconds):
+    waits.append(seconds)
+
+  real, asyncio.sleep = asyncio.sleep, sleep
+  try:
+    agent = harness.Agent(Session(d))
+    # the endpoint is up, but fails on this conversation again and again
+    failing = [harness.StreamCut("internal error")] * 11
+    work = reply("", ("bash", {"command": "sleep 1; mkdir -p output;"
+                               " echo '{}' > output/a.json; echo looked"}))
+    sent = scripted(agent, [work, *failing, reply("Done.")], True)
+    assert await agent.run() == "Done." and agent.restarts == 1
+    assert "looked" in sent[-1][2]["content"] and len(sent[-1]) == 3
+    assert 600 <= sum(waits) < 1000, sum(waits)
+    # when every call hangs, the clock counts, not only the waits
+    clock = [0]
+
+    class Clock:
+      monotonic = staticmethod(lambda: clock[0])
+
+    waits.clear()
+    agent = harness.Agent(Session(d))
+    sent = scripted(agent, [work, *failing[:4], reply("Done.")], True)
+    take = agent.stream
+
+    async def slow(*args, **kwargs):
+      clock[0] += 900
+      return await take(*args, **kwargs)
+
+    agent.stream = slow
+    harness.time, kept = Clock, harness.time
+    try:
+      assert await agent.run() == "Done." and agent.restarts == 1
+    finally:
+      harness.time = kept
+    assert sum(waits) == 20, waits
+    # one that gets through in the end stays as it is
+    waits.clear()
+    agent = harness.Agent(Session(d))
+    sent = scripted(agent, [work, *failing[:-1], reply("Done.")], True)
+    assert await agent.run() == "Done." and agent.restarts == 0
+  finally:
+    asyncio.sleep = real
+
+
+@in_folder
+async def test_side_calls_are_repeated(d):
+  waits = []
+
+  async def sleep(seconds):
+    waits.append(seconds)
+
+  real, asyncio.sleep = asyncio.sleep, sleep
+  try:
+    agent = harness.Agent(Session(d))
+    question = [{"role": "user", "content": "Any defects?"}]
+    busy = harness.StreamCut("overloaded")
+    scripted(agent, [busy] * 8 + [reply("1. The memo is missing.")])
+    assert (await agent.ask(question, "none", 0)).text.startswith("1.")
+    assert sum(waits) == 230 + 3 * 120, waits
+    for failures, error, most in (
+        ([busy] * 99, harness.StreamCut, 1800),
+        ([harness.StreamBadRequest("no")] * 2, harness.StreamBadRequest, 0)):
+      waits.clear()
+      scripted(agent, failures)
+      try:
+        await agent.ask(question, "none", 0)
+      except error:
+        assert sum(waits) <= most, waits
+      else:
+        raise AssertionError("the failure was hidden")
+  finally:
+    asyncio.sleep = real
+
+
+@in_folder
+async def test_second_check(d):
+  names = ("REVIEWER", "VERIFY_ROUNDS", "AUDIT_TURNS")
+  old = {n: getattr(harness, n) for n in names}
+  for n, value in zip(names, (True, 2, 4)):
+    setattr(harness, n, value)
+  fix = reply("", ("bash", {"command": "sleep 1; mkdir -p output;"
+                                       " echo '{}' > output/a.json"}))
+  first = "1. output/a.json: the wind load is 1.2 kPa, not 2.1 (S-501)."
+  try:
+    for second, more in (
+        ("No defects found.", []),
+        ("1. output/a.json: the unit is missing.", [reply("Fixed twice.")]),
+    ):
+      agent = harness.Agent(Session(d))
+      sent = scripted(agent, [
+          fix, reply("Done."), reply(first), fix, reply("Fixed once."),
+          reply(second), *more])
+      agent.verified = 0
+      assert await agent.run() == ("Fixed twice." if more else "Fixed once.")
+      assert "<first_check>" not in sent[2][1]["content"]
+      assert first in sent[3][-1]["content"]  # the agent gets the findings
+      again = sent[5][1]["content"]
+      assert "<first_check>\n" + first in again and "Fixed once." in again
+      if more:
+        assert second in sent[6][-1]["content"]
+      assert len(sent) == 6 + len(more), len(sent)
+    # nothing found the first time: no second look
+    agent = harness.Agent(Session(d))
+    sent = scripted(agent, [
+        fix, reply("Done."), reply("No defects found."), reply("Checked.")])
+    agent.verified = 0
+    assert await agent.run() == "Checked." and len(sent) == 4
+  finally:
+    for n, value in old.items():
+      setattr(harness, n, value)
+  text = "No defects in the tables, but: 1. The memo is missing. " + "x" * 300
+  assert harness.findings(text) == text
+  assert harness.findings("**No defects found.**") == ""
+
+
+@in_folder
+async def test_named_files_outside_the_project(d):
+  session = Session(d, f"Write {d}/away/a.json and /tmp/plan/b.json.")
+  agent = harness.Agent(session)
+  os.makedirs(f"{d}/project")
+  session.workdir = f"{d}/project"
+  await agent.mark_start()
+  time.sleep(1.1)
+  path = write(f"{d}/away/a.json", "{}")
+  _, files = await agent.inspect_outputs()
+  assert files == [path], files
+  session.workdir = "/app"
+  assert agent.delivered(["/tmp/plan/b.json", "/tmp/x.py", "/app/c.csv"]) == [
+      "/tmp/plan/b.json", "/app/c.csv"]
+
+
+def test_garbled_answers():
+  """Text that cannot be sent is repaired; a broken answer is asked again."""
+  def chunk(text, finish=None):
+    return b"data: " + json.dumps({
+        "id": "1", "object": "chat.completion.chunk", "created": 1,
+        "model": "m", "choices": [{
+            "index": 0, "delta": {"content": text}, "finish_reason": finish}],
+    }).encode() + b"\n\n"
+
+  bad = [
+      b"",
+      chunk("half"),
+      chunk("half") + b'data: {"id": "1", "choi\n\n',
+      chunk("half") + b"data: null\n\n",
+      chunk("half") + b'data: {"id": "caf\xe9"}\n\n',
+      b"<html>Bad gateway</html>",
+  ]
+  answers, bodies = [], []
+
+  async def serve(reader, writer):
+    head = (await reader.readuntil(b"\r\n\r\n")).lower()
+    size = int(re.search(rb"content-length: *(\d+)", head).group(1))
+    bodies.append(json.loads(await reader.readexactly(size)))
+    writer.write(b"HTTP/1.1 200 OK\r\nconnection: close\r\n"
+                 b"content-type: text/event-stream\r\n\r\n" + answers.pop(0))
+    await writer.drain()
+    writer.close()
+
+  async def run():
+    server = await asyncio.start_server(serve, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    harness.client = harness.openai.AsyncOpenAI(
+        base_url=f"http://127.0.0.1:{port}/v1", api_key="x", max_retries=0)
+    for data in bad:
+      answers[:] = [data, chunk("90\u00b0 \ud83d") + chunk("\ude00", "stop")]
+      agent = harness.Agent(Session("/"))
+      agent.messages = [
+          {"role": "user", "content": "caf\udce9"},
+          {"role": "user", "content": [{"type": "text", "text": "\ud800"}]}]
+      answer = await agent.complete()
+      assert answer.text == "90\u00b0 \U0001f600" and not answers, data
+      for sent in (agent.messages, bodies[-1]["messages"]):
+        assert sent[0]["content"] == "caf\ufffd"
+        assert sent[1]["content"][0]["text"] == "\ufffd"
+    server.close()
+
+  kept = harness.client, harness.RETRY_WAITS
+  harness.RETRY_WAITS = (0,)
+  try:
+    asyncio.run(run())
+  finally:
+    harness.client, harness.RETRY_WAITS = kept
+
+
+@in_folder
+async def test_empty_replies(d):
+  agent = harness.Agent(Session(d))
+  sent = scripted(agent, [reply("")] * 5 + [
+      reply("", ("bash", {"command": "mkdir output; echo '{}' > output/a.json"})),
+      reply("Done.")])
+  assert await agent.run() == "Done."
+  assert sent[1][-1]["content"].startswith("Your last reply was empty")
+  # with an answer in hand it does not wait as long
+  agent.answered, agent.session.final_message = True, "Done."
+  sent = scripted(agent, [reply("")] * 9)
+  assert await agent.loop() == "Done." and len(sent) == 3
+
+
 if __name__ == "__main__":
   for key, fn in list(globals().items()):
     if key.startswith("test_"):

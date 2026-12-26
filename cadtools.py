@@ -74,6 +74,39 @@ def _table(title: str, rows: Iterable[str], most: int, hint: str) -> list[str]:
   return out
 
 
+def _quiet(fn: Any, *args: Any) -> Any:
+  """Returns fn(*args), or None for data it cannot handle.
+
+  One odd element must not keep the agent from the rest of a model.
+  """
+  try:
+    return fn(*args)
+  except Exception:  # pylint: disable=broad-exception-caught
+    return None
+
+
+def _mend(text: str) -> str:
+  """Repairs labels of a drawing saved in another encoding than it states."""
+  text = re.sub(
+      "[\udc80-\udcff]+",
+      lambda m: m.group()
+      .encode("ascii", "surrogateescape")
+      .decode("cp1252", "replace"),
+      text,
+  )
+
+  def cell(value: str) -> str:
+    try:
+      return value.encode("cp1252").decode("utf-8")
+    except UnicodeError:
+      return value
+
+  return "\n".join(
+      row if row.isascii() else " | ".join(map(cell, row.split(" | ")))
+      for row in text.split("\n")
+  )
+
+
 # --- DXF ----------------------------------------------------------------------
 
 
@@ -162,7 +195,7 @@ class _Layout:
     self.used: set[str] = set()
     self.damaged = 0  # entities that could not be read
     for e in layout:
-      layer = e.dxf.get("layer", "0")
+      layer = _mend(e.dxf.get("layer", "0"))
       self.counts.setdefault(layer, collections.Counter())[e.dxftype()] += 1
       if only and layer.lower() != only.lower():
         continue
@@ -307,7 +340,7 @@ def dxf_text(
       for part in [model] + [s for _, s in sheets]
       for layer in part.counts
   ):
-    return (
+    return _mend(
         f"nothing is drawn on a layer named {only}; layers in use: "
         + ", ".join(sorted(model.counts))
     )
@@ -355,7 +388,7 @@ def dxf_text(
           inside.append(f"{name} | {text}")
   if not only:
     out += _table("texts inside blocks (block | text)", inside, max_rows, "")
-  return "\n".join(out)
+  return _mend("\n".join(out))
 
 
 def dxf_problems(data: bytes) -> tuple[list[str], list[str]]:
@@ -377,7 +410,10 @@ def dxf_problems(data: bytes) -> tuple[list[str], list[str]]:
   else:
     # not in repair mode: whoever opens the file may not have one
     try:
-      doc = ezdxf.read(io.StringIO(data.decode("utf-8", "surrogateescape")))
+      # as a text file, which may have Windows line ends
+      doc = ezdxf.read(
+          io.TextIOWrapper(io.BytesIO(data), "utf-8", "surrogateescape")
+      )
       auditor = doc.audit()
     except Exception as exc:  # pylint: disable=broad-exception-caught
       return [f"does not open as a DXF drawing: {exc or type(exc)}"[:300]], []
@@ -481,7 +517,9 @@ def _grids(model: Any) -> list[str]:
   for grid in model.by_type("IfcGrid"):
     frame = place.get_local_placement(grid.ObjectPlacement)
     for axis in [
-        *grid.UAxes, *grid.VAxes, *(getattr(grid, "WAxes", None) or ())
+        axis
+        for side in ("UAxes", "VAxes", "WAxes")
+        for axis in getattr(grid, side, None) or ()
     ]:
       curve = axis.AxisCurve
       if curve.is_a("IfcPolyline"):
@@ -582,7 +620,8 @@ def ifc_text(path: str, only: str | None = None, max_rows: int = 400) -> str:
     products = wanted
   total = sum(len(v) for v in products.values())
   out = [
-      f"[IFC model, {model.schema}, lengths in {_ifc_unit(model)};"
+      f"[IFC model, {model.schema}, lengths in"
+      f" {_quiet(_ifc_unit, model) or 'a unit it does not state'};"
       f" {total} elements{f', only {only}' if only else ''}]"
   ]
   if not only:
@@ -598,7 +637,9 @@ def ifc_text(path: str, only: str | None = None, max_rows: int = 400) -> str:
         ],
         max_rows, "",
     )
-    out += _table("grid axes (tag | from -> to)", _grids(model), max_rows, "")
+    out += _table(
+        "grid axes (tag | from -> to)", _quiet(_grids, model) or (), max_rows, ""
+    )
   shown = [
       p for group in products.values() for p in group[:max_rows]
       if p.Representation
@@ -614,29 +655,28 @@ def ifc_text(path: str, only: str | None = None, max_rows: int = 400) -> str:
     for p in group[:max_rows]:
       name = p.Name or p.GlobalId
       tag = getattr(p, "Tag", None)
-      kind_of = util.get_type(p)
-      place = util.get_container(p)
-      solid = _solid(p) if p.Representation else None
+      kind_of = _quiet(util.get_type, p)
+      place = _quiet(util.get_container, p)
+      solid = _quiet(_solid, p)
       parts = [f"{name}" + (f" [{tag}]" if tag and tag != name else "")]
       if kind_of is not None and kind_of is not p and kind_of.Name:
         parts.append(f"type {kind_of.Name}")
       if solid is not None:
-        section = _profile(solid.SweptArea)
+        section = _quiet(_profile, solid.SweptArea)
         if section:
           parts.append(f"section {section}")
-        try:
-          parts.append(f"{_ends(p, solid)}, length {_n(solid.Depth)}")
-        except Exception:  # pylint: disable=broad-exception-caught
-          pass
+        ends = _quiet(_ends, p, solid)
+        if ends:
+          parts.append(f"{ends}, length {_n(solid.Depth)}")
       if boxes.get(p.id()):
         parts.append(boxes[p.id()])
-      material = _material(p)
+      material = _quiet(_material, p)
       if material:
         parts.append(material)
       if place is not None and place.Name:
         parts.append(f"on {place.Name}")
       rows.append(" | ".join(parts))
-      properties = _properties(p) if detail else ""
+      properties = _quiet(_properties, p) if detail else ""
       if properties:
         rows[-1] += "\n    " + properties
     out += ["", f"== {kind}: {len(group)}"] + rows

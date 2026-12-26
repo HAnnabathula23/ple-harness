@@ -37,12 +37,14 @@ ple-harness additions (each can be switched off for ablations):
   tools; `view_pages` too when `VISION` is on (default: Claude and Gemini).
 - `VERIFY_ROUNDS` (default `1`): when the model first says it is done, the
   harness checks the paths the task names and asks it to verify and fix its
-  work this many times before accepting the answer. It skips this with less
-  than `VERIFY_MIN_SEC` (default `600`) to spare.
+  work. With `2`, the reviewer then looks at its corrections once, if it had
+  found something. The harness skips a round with less than `VERIFY_MIN_SEC`
+  (default `600`) to spare.
 - `REVIEWER` (default `0`): in the first verification round, a fresh model
   conversation that sees the task and the produced files lists defects. With
   `AUDIT_TURNS` (default `12`, `0` for a single call) it can also read and
-  search the project's documents, and nothing else.
+  search the project's documents and, with `AUDIT_BASH`, run calculations in a
+  scratch folder.
 - `FILE_CHECKS` (default `1`): the harness opens the produced files itself and
   reports the ones that are broken, stale or unfinished. It keeps a copy of
   the deliverables that open, and puts one back if a later step breaks it.
@@ -194,10 +196,24 @@ FINISH_MARGIN_SEC = 180
 RETRY_WAITS = (5, 15, 30, 60, 120)
 # ple-harness: after RETRY_WAITS, keep retrying rate limits, overloads and
 # dropped connections every RETRY_WAITS[-1] seconds (or the server's
-# Retry-After, up to RETRY_AFTER_MAX) until this many seconds of waiting, so a
-# busy shared gateway or a free-tier rate limit does not end the task.
-RETRY_PATIENCE_SEC = int(os.environ.get("RETRY_PATIENCE_SEC", "1800") or 0)
+# Retry-After, up to RETRY_AFTER_MAX), so that a busy shared gateway does not
+# end the task. The evaluator runs a task again only if it failed before the
+# model wrote anything: until then the harness gives up after 30 minutes of
+# waiting, and later not before the task's time ends. RETRY_PATIENCE_SEC sets
+# one limit for both.
+RETRY_PATIENCE_SEC = os.environ.get("RETRY_PATIENCE_SEC", "")
 RETRY_AFTER_MAX = 600
+# time without an answer after which a short question shows whether the
+# endpoint is down or only fails on this conversation, which then goes on in a
+# new one; both this and the next count the failed calls too
+STUCK_SEC = 600
+STUCK_CALLS = 3
+# time after which a failing reviewer's or notes call is given up
+ASK_PATIENCE_SEC = 1800
+# empty replies in a row that end a task without an answer
+EMPTY_TURNS = 5
+# new conversations a task may start after the endpoint refused the old one
+RESTARTS = 2
 # ple-harness: an optional cap, in seconds, on the task's own time limit, for
 # dev runs on machines that stop a job sooner (GitHub Actions: 6 hours a job,
 # image builds and grading included). 0 keeps the task's limit.
@@ -396,6 +412,23 @@ An independent checking engineer who saw the task statement, the text of your fi
 Weigh each point against the documents; fix the ones that are right.
 """
 
+# what the reviewer's first message says when it looks at the corrections
+BACKCHECK_NOTE = """
+
+This is the second check. The first one listed the defects below, and the engineer has revised the files since. Check \
+first that each of them is resolved in the files, or was not a defect, and that the changes broke nothing else. Report \
+only what is wrong now.
+<first_check>
+{findings}
+</first_check>"""
+
+BACKCHECK_PROMPT = """The checking engineer looked at your revised files once more and reported:
+<review>
+{review}
+</review>
+Weigh each point against the documents and fix the ones that are right, without disturbing what is already right. Open \
+every file you change again to confirm it. Then reply with your final report (no tool call)."""
+
 REVIEWER_SYSTEM = """You are a meticulous checking engineer. A colleague produced the files below for the task \
 below; you see the task statement, the text of their files and their summary, but not the project's source \
 documents. List concrete defects only: missing deliverables or sections, a wrong file name, format or location, \
@@ -419,6 +452,8 @@ that contradict each other. For each give the file, what is wrong, the correct v
 page that shows it. Say "unsure" where you could not confirm something. You cannot see work done inside the task's own \
 applications, so do not report it as missing. No praise. If nothing is wrong, answer "No defects found." Stay under \
 500 words."""
+
+NO_DEFECTS = re.compile(r"\W*no (?:further |remaining |other )?defects\b", re.I)
 
 # what the auditor's prompt says when it may run code, else nothing
 AUDIT_CODE = {
@@ -449,6 +484,24 @@ BUDGET_PROMPT = (
     " make sure every deliverable is written, complete and at the right path,"
     " then reply with your final report (no tool call)."
 )
+
+EMPTY_PROMPT = (
+    "Your last reply was empty: neither text nor a tool call came through."
+    " Continue the task. If a tool call was lost, make it again with shorter"
+    " arguments, for example by writing a long file in parts. When the task is"
+    " done, answer with your summary of the deliverables."
+)
+
+RESTART_PROMPT = """[harness] The model endpoint refused the conversation so far, so it goes on in this new one. \
+Nothing in the container is lost.
+
+Files created or changed so far:
+{files}
+
+Your notes:
+{notes}
+{steps}
+Go on from there: look at the files that exist, write what is missing, check it, and then give your final report."""
 
 PROBE_SCRIPT = r"""
 set +e
@@ -739,8 +792,8 @@ VIEW_TOOL = tool(
 )
 # Absolute paths a task statement names, deliverables among them
 PATH_RE = re.compile(
-    r"(?<![\w./-])(/(?:app|filesystem|workdir|workspace|data|output|outputs"
-    r"|home|mnt|srv|project|task)(?:/[^\s`'\"<>()\[\]{},;|*]*)?)"
+    r"(?<![\w./-])(/(?:app|filesystem|workdir|workspace|data|outputs?"
+    r"|home|mnt|srv|project|task)\b(?:/[^\s`'\"<>()\[\]{},;|*]*)?)"
 )
 # and files in an output folder it names by a relative path
 OUTPUT_RE = re.compile(
@@ -776,6 +829,9 @@ def retry_after(error: BaseException) -> float:
 def named_paths(instruction: str) -> list[str]:
   """Returns the absolute paths a task statement names, in order, deduplicated.
 
+  These are the paths in the usual project folders, and those of files with one
+  of the usual types anywhere else.
+
   Args:
     instruction: The task statement.
 
@@ -783,8 +839,13 @@ def named_paths(instruction: str) -> list[str]:
     Up to 40 paths, with trailing punctuation removed.
   """
   out: list[str] = []
-  for m in PATH_RE.finditer(instruction):
-    p = m.group(1).rstrip(".:!?")
+  found = [(m.start(), m.group(1)) for m in PATH_RE.finditer(instruction)] + [
+      (m.start(), m.group(1))
+      for m in NAME_RE.finditer(instruction)
+      if re.match(r"/[^/]", m.group(1))  # and not the end of a web address
+  ]
+  for _, p in sorted(found):
+    p = p.rstrip(".:!?")
     if p.count("/") >= 2 and p not in out:
       out.append(p)
   return out[:40]
@@ -857,6 +918,33 @@ def image_parts(content: Any) -> int:
       for p in content
       if isinstance(p, dict) and p.get("type") in ("image_url", "input_image")
   )
+
+
+def clean(value: Any) -> Any:
+  """Returns `value` with every string in it fit to be sent.
+
+  A damaged document or a split emoji leaves halves of UTF-16 pairs in a text.
+  They have no UTF-8 form, so the request with them would raise an error.
+  """
+  if isinstance(value, str):
+    return value.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
+  if isinstance(value, list):
+    return [clean(v) for v in value]
+  if isinstance(value, dict):
+    return {k: clean(v) for k, v in value.items()}
+  return value
+
+
+def passing(error: Exception) -> bool:
+  """Whether a failed model call may succeed when it is simply made again."""
+  if isinstance(error, openai.APIStatusError):
+    return error.status_code in (408, 409, 429) or error.status_code >= 500
+  return isinstance(error, (openai.APIError, StreamCut))
+
+
+def findings(said: str) -> str:
+  """Returns a review, or "" if all it says is that nothing is wrong."""
+  return "" if len(said) < 300 and NO_DEFECTS.match(said) else said
 
 
 def clip(text: str, limit: int = TOOL_RESULT_CHARS) -> str:
@@ -1458,6 +1546,7 @@ class Agent:
     # whether session.final_message holds a finished answer
     self.answered = False
     self.verified = 0
+    self.findings = ""  # the defects the reviewer listed last
     self.wrap_turns: int | None = None  # turns since a soft budget ran out
     self.totals = {"input": 0, "cached": 0, "output": 0, "calls": 0}
     self.started = time.monotonic()
@@ -1471,6 +1560,8 @@ class Agent:
     self.kept: dict[str, str] = {}  # deliverable: its last good copy
     self.packed: set[str] = set()  # names of the files in produced archives
     self.audit_ran_code = False
+    self.recap = ""  # the notes that last replaced older turns
+    self.restarts = 0
     self.vision_off = False  # set when the endpoint refuses images
     if DOC_TOOLS:
       self.tools += DOC_TOOL_DEFS + ([VIEW_TOOL] if VISION else [])
@@ -1480,6 +1571,12 @@ class Agent:
     return path in self.named or any(
         path.endswith("/" + o) for o in self.outputs
     )
+
+  def delivered(self, files: list[str]) -> list[str]:
+    """Leaves out scratch files: those in /tmp that the task does not name."""
+    if self.session.workdir.startswith("/tmp/"):
+      return files
+    return [f for f in files if not f.startswith("/tmp/") or self.wanted(f)]
 
   def system_prompt(self, mcp: str, left: float | None) -> str:
     """Builds the system prompt for this task."""
@@ -1584,6 +1681,11 @@ class Agent:
       # what it streamed is the answer if the summary call fails too
       except CutOff:
         return await self.finish("Time is almost up.")
+      except openai.OpenAIError as exc:
+        if not await self.safely(self.start_over(exc), False):
+          raise
+        nudges, head = 0, ""
+        continue
       self.turns += 1
       arguments = [parse_arguments(call) for call in reply.calls.values()]
       if reply.text or reply.calls:
@@ -1612,7 +1714,9 @@ class Agent:
               ),
           })
           continue
-        if visible(reply.text) or nudges >= 2:
+        if visible(reply.text) or nudges >= (
+            2 if self.answered else EMPTY_TURNS
+        ):
           # the model says it is done: have it check its work first
           check = (
               await self.safely(self.verify_prompt(text), "")
@@ -1633,13 +1737,8 @@ class Agent:
             continue
           return text or self.session.final_message
         nudges += 1  # only consecutive empty turns end the run
-        self.messages.append({
-            "role": "user",
-            "content": (
-                "Continue the task; when it is done, answer with "
-                "your summary of the deliverables."
-            ),
-        })
+        await self.session.log(f"empty reply, finish reason {reply.finish}")
+        self.messages.append({"role": "user", "content": EMPTY_PROMPT})
         continue
       nudges, head = 0, ""
       for call, args in zip(reply.calls.values(), arguments):
@@ -1668,6 +1767,63 @@ class Agent:
       self.prompt_tokens = self.prompt_size()
       if self.prompt_tokens > self.compact_at() and not self.last_call:
         await self.safely(self.compact(), False)
+
+  async def start_over(self, error: Exception) -> bool:
+    """Goes on in a new conversation after the endpoint refused the old one.
+
+    An error now would end the task, and the evaluator runs it again only if
+    the model had written nothing yet. The new conversation holds the task, the
+    notes, the files so far and, the first time, the last steps as plain text.
+
+    Args:
+      error: What the endpoint said.
+
+    Returns:
+      Whether there is a new conversation.
+    """
+    if self.restarts >= RESTARTS or not self.turns:
+      return False
+    self.restarts += 1
+    await self.session.log(
+        f"new conversation {self.restarts}, because: {str(error)[:300]}"
+    )
+    _, files = await self.inspect_outputs()
+    steps = self.last_steps(60_000) if self.restarts == 1 else ""
+    self.messages = self.messages[:2] + [{
+        "role": "user",
+        "content": RESTART_PROMPT.format(
+            files="\n".join(files[:120]) or "(none)",
+            notes="\n\n".join(filter(None, [self.recap, self.notes]))
+            or "(none)",
+            steps=(
+                f"\nThe last steps of the old conversation, shortened:\n{steps}\n"
+                if steps
+                else ""
+            ),
+        ),
+    }]
+    self.prompt_tokens = self.prompt_size()
+    return True
+
+  def last_steps(self, limit: int) -> str:
+    """Writes the end of the conversation as plain text of `limit` characters."""
+    limit = min(limit, COMPACT_AT_TOKENS)
+    out = []
+    for m in reversed(self.messages[2:]):
+      content = m.get("content") or ""
+      if isinstance(content, list):
+        content = " ".join(p.get("text") or "" for p in content)
+      text = clip(content, 1500)
+      for call in m.get("tool_calls") or []:
+        text += (
+            f"\n[called {call['function']['name']} with"
+            f" {clip(call['function']['arguments'], 1500)}]"
+        )
+      limit -= len(text)
+      if limit < 0:
+        break
+      out.append(f"{m['role']}: {text.strip()}")
+    return "\n\n".join(reversed(out))
 
   # --- ple-harness: workspace probe, verification and budgets -----------------
 
@@ -1742,10 +1898,14 @@ for p in {quoted}; do
 done
 echo "@@CHANGED@@"
 if [ -e /tmp/.harness_t0 ]; then newer="-newer /tmp/.harness_t0"; else newer="-newermt @$ref"; fi
-for root in "$(pwd)" /app /filesystem /workdir /workspace /data /output; do
-  [ -d "$root" ] && find "$root" -xdev \\( -name .git -o -name __pycache__ -o -path /app/tools \\) -prune \\
-    -o -type f $newer -print 2>/dev/null
-done | sort -u | head -n 300
+changed() {{
+  for root in "$@"; do
+    [ -e "$root" ] && find "$root" -xdev \\( -name .git -o -name __pycache__ -o -path /app/tools \\) -prune \\
+      -o -type f $newer -print 2>/dev/null
+  done | sort -u | head -n 300
+}}
+changed {quoted}
+changed "$(pwd)" /app /filesystem /workdir /workspace /data /output
 """
     try:
       result = await self.session.exec(script, 120)
@@ -1753,6 +1913,7 @@ done | sort -u | head -n 300
       return f"(the check failed: {exc})", []
     named, _, changed = (result.get("output") or "").partition("@@CHANGED@@")
     files = [line for line in changed.split("\n") if line.startswith("/")]
+    files = list(dict.fromkeys(files))
     return named.strip() or "(the task names no absolute paths)", files
 
   async def pace(self) -> str:
@@ -1812,13 +1973,26 @@ done | sort -u | head -n 300
   async def verify_prompt(self, summary: str) -> str:
     """Builds the next verification round's prompt.
 
+    The first round is a check by the agent itself with the file checks and the
+    reviewer's findings. In the second the reviewer looks at the corrections.
+
     Args:
       summary: The model's latest final answer.
 
     Returns:
-      The prompt.
+      The prompt, or "" if there is nothing (more) to correct.
     """
     self.verified += 1
+    if self.verified > 1:
+      if not self.findings:
+        return ""
+      _, files = await self.inspect_outputs()
+      self.findings = await self.review(files, summary, self.findings)
+      await self.session.log(
+          f"verification round {self.verified}: the reviewer has"
+          f" {'more findings' if self.findings else 'no more findings'}"
+      )
+      return self.findings and BACKCHECK_PROMPT.format(review=self.findings)
     named, files = await self.inspect_outputs()
     found = ""
     if FILE_CHECKS:
@@ -1828,13 +2002,13 @@ done | sort -u | head -n 300
     missed = self.coverage(files)
     absent = self.absent(files) if FILE_CHECKS else ""
     review = ""
-    if REVIEWER and self.verified == 1:
-      text = await self.review(files, summary)
+    if REVIEWER:
+      self.findings = await self.review(files, summary)
       if self.audit_ran_code:  # it may have left files of its own
         named, files = await self.inspect_outputs()
-      if text:
+      if self.findings:
         review = REVIEW_NOTE.format(
-            review=text,
+            review=self.findings,
             seen=(
                 "the project's documents"
                 if AUDIT_TURNS and DOC_TOOLS
@@ -1870,15 +2044,19 @@ done | sort -u | head -n 300
         if name.lower() not in have
     )
 
-  async def review(self, files: list[str], summary: str) -> str:
+  async def review(
+      self, files: list[str], summary: str, earlier: str = ""
+  ) -> str:
     """Asks a fresh model call, without the conversation, to list defects.
 
     Args:
       files: Files changed during the task.
       summary: The agent's own final answer.
+      earlier: Its findings before the agent's corrections, if this is the
+        second time.
 
     Returns:
-      The reviewer's findings, or "" if the call failed.
+      The reviewer's findings, or "" if it has none or the call failed.
     """
     budget, parts = REVIEW_CHARS, []
     for path, text in await self.produced(files):
@@ -1913,22 +2091,25 @@ done | sort -u | head -n 300
                     if audit
                     else ""
                 )
+                + (BACKCHECK_NOTE.format(findings=earlier) if earlier else "")
             ),
         },
     ]
     if audit:
+      turns = max(3, AUDIT_TURNS // 2) if earlier else AUDIT_TURNS
       try:
-        return await self.audit(messages, code)
+        said = await self.audit(messages, code, turns)
       finally:
         if code:
           await self.guarded(files, False)
+      return findings(said)
     try:
-      reply = await self.stream(messages, "none", self.finish_margin, tools=[])
+      reply = await self.ask(messages, "none", self.finish_margin, tools=[])
     except (openai.OpenAIError, asyncio.TimeoutError) as exc:
       await self.session.log(f"review failed: {str(exc)[:200]}")
       return ""
     await self.report(reply)
-    return visible(reply.text)
+    return findings(visible(reply.text))
 
   @staticmethod
   def guard(files: list[str], save: bool) -> str:
@@ -1994,7 +2175,7 @@ done | sort -u | head -n 300
       delivered, then the files the task names. What an archive holds in the
       same form as a file on disk is shown once, as that file.
     """
-    files = [f for f in files if not f.startswith("/tmp/")]
+    files = self.delivered(files)
     archives = [f for f in files if engtools.ext(f) == ".zip"][:3]
     loose = [f for f in files if engtools.ext(f) != ".zip"]
     loose.sort(key=lambda f: not self.wanted(f))
@@ -2014,7 +2195,10 @@ done | sort -u | head -n 300
     return first + rest
 
   async def audit(
-      self, messages: list[dict[str, Any]], code: bool = False
+      self,
+      messages: list[dict[str, Any]],
+      code: bool = False,
+      turns: int = AUDIT_TURNS,
   ) -> str:
     """Runs the reviewer as a short conversation with tools of its own.
 
@@ -2023,6 +2207,7 @@ done | sort -u | head -n 300
     Args:
       messages: Its system prompt and first message.
       code: Whether it may run code.
+      turns: How often it may use its tools.
 
     Returns:
       Its findings, or "" if it did not get to an answer.
@@ -2036,20 +2221,19 @@ done | sort -u | head -n 300
     names = {t["function"]["name"] for t in tools}
     # leave the agent time to act on the findings
     reserve = self.finish_margin + VERIFY_MIN_SEC / 2
-    seen, failures = 0, 0
-    turn = 0
-    while turn <= AUDIT_TURNS:
+    seen, turn = 0, 0
+    while turn <= turns:
       left = self.session.time_left()
       if left is not None and left < reserve + 30:
         break
-      last = turn == AUDIT_TURNS or seen > AUDIT_CHARS
+      last = turn == turns or seen > AUDIT_CHARS
       if last:
         messages.append({
             "role": "user",
             "content": "Answer now with your findings (no tool call).",
         })
       try:
-        reply = await self.stream(
+        reply = await self.ask(
             messages, "none" if last else "auto", reserve, tools=tools
         )
       except (openai.OpenAIError, asyncio.TimeoutError) as exc:
@@ -2065,18 +2249,12 @@ done | sort -u | head -n 300
           # better an answer from the start of each result than none
           for m in long:
             m["content"] = clip(m["content"], 2 * UNREAD_KEEP)
-          turn = AUDIT_TURNS
+          turn = turns
           continue
-        failures += 1
-        if failures > 3 or isinstance(exc, asyncio.TimeoutError):
-          break
-        await asyncio.sleep(
-            max(RETRY_WAITS[failures - 1], min(retry_after(exc), 120))
-        )
-        continue
+        break
       await self.report(reply)
       if not (last or reply.calls or visible(reply.text)):
-        turn = AUDIT_TURNS  # its output went to hidden reasoning: ask again
+        turn = turns  # its output went to hidden reasoning: ask again
         continue
       if last or not reply.calls:
         await self.session.log(f"audit: {turn + 1} turn(s)")
@@ -2135,7 +2313,7 @@ done | sort -u | head -n 300
     good: list[str] = []
     end = time.monotonic() + CHECK_SEC
     self.packed = set()
-    files = [f for f in files if not f.startswith("/tmp/")]
+    files = self.delivered(files)
     # what gets delivered first
     files.sort(key=lambda f: not self.wanted(f) and engtools.ext(f) != ".zip")
     for path in files[:CHECK_FILES]:
@@ -2687,7 +2865,9 @@ done | sort -u | head -n 300
     """
     reserve = self.finish_margin if reserve is None else reserve
     waits = iter(RETRY_WAITS)
-    waited = 0
+    began, waited, failed = time.monotonic(), 0, 0
+    worked = self.turns > 0  # the endpoint has answered before
+    alive = False  # it answers, but not to this conversation
     while True:
       try:
         reply = await self.stream(self.messages, tool_choice, reserve, head)
@@ -2698,7 +2878,9 @@ done | sort -u | head -n 300
       except openai.APIStatusError as exc:
         if exc.status_code == 400 and await self.remedy(str(exc)):
           continue
-        if not (exc.status_code in (408, 409, 429) or exc.status_code >= 500):
+        patient = passing(exc)
+        # a key or path that worked before may be refused for a moment
+        if not patient and not (worked and exc.status_code in (401, 403, 404)):
           raise
         failure = exc
       except StreamBadRequest as exc:
@@ -2707,9 +2889,22 @@ done | sort -u | head -n 300
         raise
       # a connection error, a timeout, or a stream that errored or ended early
       except (openai.APIError, StreamCut) as exc:
-        failure = exc
+        failure, patient = exc, True
+      if alive:
+        raise failure
+      failed += 1
+      if (
+          worked
+          and failed >= STUCK_CALLS
+          and max(waited, time.monotonic() - began) >= STUCK_SEC
+          and self.restarts < RESTARTS
+      ):
+        alive = await self.answers()
+        if alive:  # try once more: it may have been down until now
+          continue
       wait = next(waits, None)
-      if wait is None and waited < RETRY_PATIENCE_SEC:
+      patience = float(RETRY_PATIENCE_SEC or ("inf" if worked else 1800))
+      if wait is None and patient and waited < patience:
         wait = RETRY_WAITS[-1]
       if wait is None:
         raise failure
@@ -2725,6 +2920,70 @@ done | sort -u | head -n 300
       await self.session.log(
           f"model call failed ({str(failure)[:300]}); again in {wait}s"
       )
+      await asyncio.sleep(wait)
+
+  async def answers(self) -> bool:
+    """Whether the endpoint answers a short question at the moment."""
+    question = [{"role": "user", "content": "Reply with the word ready."}]
+    try:
+      reply = await asyncio.wait_for(
+          self.stream(question, "none", self.finish_margin, tools=[]), 180
+      )
+    except (openai.OpenAIError, asyncio.TimeoutError):
+      return False
+    await self.report(reply)
+    if reply.finish is None:
+      return False
+    await self.session.log("the endpoint answers a short question")
+    return True
+
+  async def ask(
+      self,
+      messages: list[dict[str, Any]],
+      tool_choice: str,
+      reserve: float,
+      tools: list[dict[str, Any]] | None = None,
+  ) -> Reply:
+    """Makes a call beside the conversation, again while the endpoint is busy.
+
+    Args:
+      messages: What to send.
+      tool_choice: `"auto"` or `"none"`.
+      reserve: Seconds to hold back before the session deadline.
+      tools: The tools it offers; default the agent's.
+
+    Returns:
+      The completed `Reply`.
+
+    Raises:
+      CutOff: If the reply is not complete `reserve` seconds before the end.
+      openai.OpenAIError: If it cannot succeed, or did not within
+        `ASK_PATIENCE_SEC`.
+    """
+    waits, waited = iter(RETRY_WAITS), 0
+    began = time.monotonic()
+    while True:
+      try:
+        reply = await self.stream(messages, tool_choice, reserve, tools=tools)
+        if reply.finish is None:
+          raise StreamCut("the stream ended without a finish reason")
+        return reply
+      except openai.OpenAIError as exc:
+        wait = max(
+            next(waits, RETRY_WAITS[-1]),
+            min(retry_after(exc), RETRY_AFTER_MAX),
+        )
+        waited += wait
+        left = self.session.time_left()
+        if (
+            not passing(exc)
+            or max(waited, time.monotonic() - began) > ASK_PATIENCE_SEC
+            or (left is not None and left - wait < reserve + 30)
+        ):
+          raise
+        await self.session.log(
+            f"side call failed ({str(exc)[:200]}); again in {wait}s"
+        )
       await asyncio.sleep(wait)
 
   async def remedy(self, error: str) -> bool:
@@ -2984,8 +3243,13 @@ done | sort -u | head -n 300
 
     Raises:
       CutOff: If the stream times out at `left - reserve`.
+      StreamCut: If the answer cannot be read.
       asyncio.CancelledError: If the task is cancelled during streaming.
     """
+    try:
+      json.dumps(messages, ensure_ascii=False).encode()
+    except UnicodeEncodeError:
+      messages[:] = clean(messages)
     left = self.session.time_left()
     self.max_output = self.output_limit()
     reply = Reply()
@@ -3044,6 +3308,14 @@ done | sort -u | head -n 300
       ):
         raise
       raise StreamBadRequest(said["message"]) from exc
+    except openai.OpenAIError:
+      raise
+    # half a JSON line, bytes that are not text, or a chunk of another shape
+    except (ValueError, TypeError, AttributeError, LookupError) as exc:
+      raise StreamCut(
+          f"unreadable answer ({type(exc).__name__}: {str(exc)[:200]})"
+      ) from exc
+    reply.text = clean(reply.text)
     for n, call in reply.calls.items():
       call["id"] = call["id"] or f"call_{n}_{len(self.messages)}"
       # some open models leak chat-template tokens into it
@@ -3304,12 +3576,12 @@ done | sort -u | head -n 300
       Decoded file contents, or a notice if the file is binary or empty.
     """
     data = await self.session.read_file(self.path(path))
-    if b"\0" in data[:8192]:
+    if b"\0" in data[:8192] and data[:2] not in (b"\xff\xfe", b"\xfe\xff"):
       return (
           f"{path} is a binary file ({len(data)} bytes); inspect it with bash"
           " (python3, unzip -l, ...)"
       )
-    return data.decode("utf-8", "replace") or "(empty file)"
+    return engtools.plain(data) or "(empty file)"
 
   async def write_file(
       self, path: str, content: str, append: bool = False
@@ -3480,24 +3752,26 @@ done | sort -u | head -n 300
     if cut < 10:  # too few turns to be worth a notes call
       return False
     try:
-      notes = await self.stream(
+      notes = await self.ask(
           older + [{"role": "user", "content": SUMMARY_PROMPT}],
           "none",
           self.finish_margin,
       )
-    except (openai.APIError, StreamCut, asyncio.TimeoutError) as exc:
+    except (openai.OpenAIError, asyncio.TimeoutError) as exc:
       await self.session.log(
           f"context: notes failed ({str(exc)[:200] or 'out of time'})"
       )
       return False
     await self.report(notes)
     text = visible(notes.text)
-    if notes.finish is None or not text:
-      why = "were cut short" if notes.finish is None else "came back empty"
-      await self.session.log(f"context: the notes {why}, so the turns are kept")
+    if not text:
+      await self.session.log(
+          "context: the notes came back empty, so the turns are kept"
+      )
       return False
     if notes.finish == "length":
       text += "\n[the notes were cut off at the output limit]"
+    self.recap = text
     self.messages = (
         self.messages[:2]
         + [{

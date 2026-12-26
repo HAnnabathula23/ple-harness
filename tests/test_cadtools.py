@@ -76,6 +76,23 @@ def test_dxf_tables():
   assert "could not be read" not in text
 
 
+def test_dxf_encodings():
+  """Special characters survive a file that states another encoding."""
+  import ezdxf
+
+  for version in ("R12", "R2010"):
+    doc = ezdxf.new(version)
+    doc.modelspace().add_text(
+        "\u00d812 @ 90\u00b0", dxfattribs={"layer": "CAF\u00c9"})
+    out = io.StringIO()
+    doc.write(out)
+    for encoding in ("utf-8", "cp1252"):
+      data = out.getvalue().encode(encoding)
+      for only in (None, "caf\u00e9"):
+        text = cadtools.dxf_text(data, only)
+        assert "CAF\u00c9 | 0, 0 | \u00d812 @ 90\u00b0" in text, ascii(text)
+
+
 def test_dxf_one_layer_and_limits():
   data = make_dxf(300)
   text = cadtools.dxf_text(data)
@@ -94,6 +111,8 @@ def test_dxf_problems():
 
   data = make_dxf()
   assert cadtools.dxf_problems(data) == ([], [])
+  windows = data.replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
+  assert cadtools.dxf_problems(windows) == ([], [])
   assert cadtools.dxf_problems(data[: len(data) // 2])[0]
   assert cadtools.dxf_problems(b"a drawing")[0]
   out = io.StringIO()
@@ -205,6 +224,20 @@ def test_ifc_tables():
     # a parent type stands for the types below it
     assert "3 elements" in cadtools.ifc_text(path, "IfcBuiltElement") or (
         "3 elements" in cadtools.ifc_text(path, "IfcBuildingElement"))
+    # data it cannot handle leaves a gap, not an error
+    def odd(*_):
+      raise ValueError("odd data")
+    names = ("_material", "_properties", "_ends", "_grids", "_ifc_unit")
+    kept = {n: getattr(cadtools, n) for n in names}
+    try:
+      for n in names:
+        setattr(cadtools, n, odd)
+      text = cadtools.ifc_text(path)
+    finally:
+      for n, fn in kept.items():
+        setattr(cadtools, n, fn)
+    assert "BM1 [101] | type B-1 | section W310x39" in text, text
+    assert "Brace | section R50 Radius=50" in text and "Roof | 6000" in text
     out = subprocess.run(
         [sys.executable, cadtools.__file__, "--ifc", path, "400", "IfcMember"],
         capture_output=True, text=True, check=True).stdout
@@ -265,7 +298,7 @@ def test_agent_reads_cad_and_archives():
     # the reviewer sees each file once, the archive's own files included
     asked = []
 
-    async def audit(messages, code):
+    async def audit(messages, code, _):
       assert not code, "no shell for the auditor when the copies failed"
       asked.append(messages[1]["content"])
       return "fine"
