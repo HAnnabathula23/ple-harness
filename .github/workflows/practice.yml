@@ -1,12 +1,14 @@
-# Runs the harness on practice tasks written for this repository, with open
-# models on a hosted API. Those models are far stronger than what the runner can
-# serve itself (dev-eval), so this shows how the harness behaves with a model
-# closer to the one of Stage 2. The API's terms let its owner learn from what it
-# is sent, so no competition data ever goes there: this workflow has no access to
-# the dataset, and must not get it.
+# Runs the harness on practice tasks written for this repository (tests/practice),
+# with open models on a hosted API. Those models are far stronger than what the
+# runner can serve itself (dev-eval), so this shows how the harness behaves with
+# a model closer to the one of Stage 2. The API's terms let its owner learn from
+# what it is sent, so no competition data ever goes there: this workflow has no
+# access to the dataset, and must not get it.
 #
 # The public log shows scores, tokens and times. The models' own words are
 # encrypted with RESULTS_PASSPHRASE; fetch them with ci/collect.sh.
+#
+# Repository secrets: MODEL_API_KEY (the API's key) and RESULTS_PASSPHRASE.
 name: practice
 
 on:
@@ -16,20 +18,38 @@ on:
         description: Models of the API, separated by spaces
         required: true
       mode:
+        description: probe asks three short questions, play runs the tasks
         type: choice
-        options: [probe]
-        default: probe
+        options: [probe, play]
+        default: play
+      tasks:
+        description: Practice tasks (see tests/practice)
+        default: rooftop_unit anchors pipes floor_plan
+      configs:
+        description: Configurations, by name or as SWITCH=0,SWITCH=0
+        default: full
+      repeats:
+        description: Runs of each task and configuration
+        default: "1"
+      parallel:
+        description: Runs at once, for each model
+        default: "4"
+      limit:
+        description: Seconds that one run may take
+        default: "6000"
 
 permissions:
   contents: read
 
+env:
+  LIVE_BASE_URL: https://integrate.api.nvidia.com/v1
+  MODELS: ${{ inputs.models }}
+
 jobs:
-  practice:
+  probe:
+    if: inputs.mode == 'probe'
     runs-on: ubuntu-24.04
-    timeout-minutes: 350
-    env:
-      LIVE_BASE_URL: https://integrate.api.nvidia.com/v1
-      MODELS: ${{ inputs.models }}
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
         with:
@@ -40,9 +60,79 @@ jobs:
           uv venv --python 3.12 ../venv
           uv pip install --python ../venv/bin/python -r requirements.txt
       - name: Probe
-        if: inputs.mode == 'probe'
         env:
           LIVE_API_KEY: ${{ secrets.MODEL_API_KEY }}
         run: |
           read -ra models <<< "$MODELS"
           ../venv/bin/python ci/probe_models.py "${models[@]}"
+
+  plan:
+    if: inputs.mode == 'play'
+    runs-on: ubuntu-24.04
+    outputs:
+      models: ${{ steps.split.outputs.models }}
+    steps:
+      - id: split
+        run: |
+          models=$(jq -cn --arg text "$MODELS" '$text | [splits("[ ,]+") | select(. != "")]')
+          echo "models=$models" >> "$GITHUB_OUTPUT"
+
+  play:
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    strategy:
+      fail-fast: false
+      matrix:
+        model: ${{ fromJSON(needs.plan.outputs.models) }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install what the harness and its tasks need
+        run: |
+          # the containers of the real tasks have an office suite and PDF tools
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends bubblewrap \
+            libreoffice-calc libreoffice-writer poppler-utils > /dev/null
+          # Ubuntu 24.04 blocks unprivileged user namespaces by default
+          sudo sysctl -q -w kernel.apparmor_restrict_unprivileged_userns=0
+          sudo mkdir -p /app  # tests/evaluator.py mounts each run's folder here
+          pipx install uv
+          uv venv --python 3.12 ../venv
+          uv pip install --python ../venv/bin/python -r requirements.txt reportlab \
+            pandas matplotlib pdfplumber
+          ../venv/bin/python tests/test_practice.py 2> /dev/null
+      - name: Play
+        env:
+          LIVE_API_KEY: ${{ secrets.MODEL_API_KEY }}
+          MODEL: ${{ matrix.model }}
+          TASKS: ${{ inputs.tasks }}
+          CONFIGS: ${{ inputs.configs }}
+          REPEATS: ${{ inputs.repeats }}
+          PARALLEL: ${{ inputs.parallel }}
+          LIMIT: ${{ inputs.limit }}
+        run: |
+          ../venv/bin/python tests/run_practice.py --models "$MODEL" \
+            --tasks "$TASKS" --configs "$CONFIGS" --repeats "$REPEATS" \
+            --parallel "$PARALLEL" --limit "$LIMIT" \
+            --stop-after $((345 * 60 - LIMIT)) --out ../practice \
+            | tee ../practice.log
+          sed -n '/^| /p' ../practice.log >> "$GITHUB_STEP_SUMMARY"
+      - name: Encrypt the records
+        if: always()
+        id: pack
+        env:
+          RESULTS_PASSPHRASE: ${{ secrets.RESULTS_PASSPHRASE }}
+          MODEL: ${{ matrix.model }}
+        run: |
+          name=${MODEL//\//_}
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+          ci/pack.sh ../practice ../practice.log "$name.tgz.enc"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: practice-${{ steps.pack.outputs.name }}
+          path: ${{ steps.pack.outputs.name }}.tgz.enc
+          retention-days: 30
+          if-no-files-found: warn

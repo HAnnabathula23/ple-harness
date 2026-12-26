@@ -1,7 +1,7 @@
 """End-to-end smoke test of serve.py without Docker.
 
 It starts serve.py and a mock evaluator that runs the harness's requests in a
-local sandbox folder (paths under /app and /tmp are mapped into it).
+local sandbox folder (evaluator.py).
 
 Scripted mode (default) also starts a scripted OpenAI-compatible model server
 and checks the flow the harness adds on top of custom-openai: workspace probe,
@@ -19,81 +19,38 @@ noticing a superseding addendum. It checks the deliverables and the answer.
   LIVE_BASE_URL=https://.../v1 LIVE_MODEL=<model> LIVE_API_KEY=... \
       python tests/mock_eval.py --live
 
-Commands the model runs go through macOS sandbox-exec (or bubblewrap on Linux)
-with no network and no writes outside the sandbox folder.
+evaluator.py runs the commands, with no network and no writes outside the
+sandbox folder.
 
 Needs the packages in requirements.txt and reportlab.
 """
 
 from __future__ import annotations
 
-import asyncio
-import base64
 import email.message
 import http.server
 import json
 import os
 import re
-import shutil
-import socket
-import subprocess
 import sys
-import tempfile
 import threading
 import time
 
-import websockets
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 sys.path.insert(0, HERE)
+from evaluator import Box, free_port  # noqa: E402
 from test_engtools import make_pdf  # noqa: E402
 
-SB = os.path.realpath(tempfile.mkdtemp(prefix="ple-mock-"))
+BOX = Box()
+local = BOX.local
 SEEN: list[dict] = []  # requests the fake model received
 RATE_LIMITED: list[bool] = []  # set once the fake model has answered 429
-MAP = re.compile(r"(?<![\w./-])/(app|tmp)(?=/|\b)")
 LIVE = "--live" in sys.argv
 STALL_TASK = "Size footing F1 and write its width to /app/output/width.json."
 STALL_ANSWER = "The footing is 3.3 m wide: see /app/output/width.json."
 OVER = threading.Event()  # set at the end, so that stalled replies stop
-
-
-def local(path: str) -> str:
-  """Maps a container path into the sandbox; never resolves outside it."""
-  return SB + os.path.normpath(os.path.join("/app", path))
-
-
-def inside(data: bytes, path: str) -> bytes:
-  """Points a script's /app and /tmp paths into the sandbox, as in commands."""
-  if not path.endswith((".py", ".sh")):
-    return data
-  text = data.decode("utf-8", "surrogateescape")
-  text = MAP.sub(lambda m: SB + m.group(0), text)
-  return text.encode("utf-8", "surrogateescape")
-
-
-def sandboxed(cmd: str) -> list[str]:
-  """Wraps a bash command so it cannot write outside SB or use the network."""
-  if sys.platform == "darwin" and shutil.which("sandbox-exec"):
-    profile = (
-        "(version 1)(allow default)(deny network*)(deny file-write*)"
-        f'(allow file-write* (subpath "{SB}") (subpath "/dev"))'
-    )
-    return ["sandbox-exec", "-p", profile, "bash", "-c", cmd]
-  if shutil.which("bwrap"):
-    return ["bwrap", "--ro-bind", "/", "/", "--bind", SB, SB, "--dev", "/dev",
-            "--proc", "/proc", "--unshare-net", "--die-with-parent",
-            "bash", "-c", cmd]
-  if LIVE:
-    raise SystemExit("live mode needs sandbox-exec (macOS) or bwrap (Linux)")
-  return ["bash", "-c", cmd]
-
-
-def free_port() -> int:
-  with socket.socket() as s:
-    s.bind(("127.0.0.1", 0))
-    return s.getsockname()[1]
 
 
 # --- the scripted model ----------------------------------------------------------
@@ -240,78 +197,8 @@ class ModelHandler(http.server.BaseHTTPRequestHandler):
     self.wfile.write(b"data: [DONE]\n\n")
 
 
-# --- the mock evaluator ----------------------------------------------------------
+# --- the live task ---------------------------------------------------------------
 
-
-async def evaluate(port: int, instruction: str, limit: int) -> dict:
-  log, usage = [], []
-  async with websockets.connect(f"ws://127.0.0.1:{port}", max_size=2**24) as ws:
-    await ws.send(json.dumps({
-        "type": "task", "protocol": 1, "session": "mock",
-        "instruction": instruction, "workdir": "/app",
-        "limits": {"agent_timeout_sec": limit, "exec_timeout_sec": 600,
-                   "max_output_bytes": 100000, "max_write_bytes": 10000000},
-        "mcp_servers": [],
-    }))
-    async for frame in ws:
-      msg = json.loads(frame)
-      kind = msg.get("type")
-      if kind == "log":
-        log.append(msg["text"])
-        if LIVE:  # show progress: a live run can take an hour
-          print(time.strftime("%H:%M:%S"), log[-1], flush=True)
-        continue
-      if kind == "usage":
-        usage.append(msg)
-        continue
-      if kind in ("done", "error"):
-        return {"end": msg, "log": log, "usage": usage}
-      reply = {"type": "result", "id": msg["id"]}
-      if kind == "exec":
-        cmd = MAP.sub(lambda m: SB + m.group(0), msg["command"])
-        try:
-          p = subprocess.run(sandboxed(cmd), cwd=local("/app"),
-                             capture_output=True, text=True, env=EXEC_ENV,
-                             timeout=msg.get("timeout_sec") or 120)
-          out = (p.stdout + p.stderr).replace(SB, "")
-          if LIVE and p.returncode:  # the live task is made up: safe to print
-            print(f"  exit {p.returncode}: {out[-600:]}", flush=True)
-          reply.update(exit_code=p.returncode, output=out[:100000],
-                       truncated=len(out) > 100000, timed_out=False)
-        except subprocess.TimeoutExpired:
-          reply.update(exit_code=124, output="", truncated=False,
-                       timed_out=True)
-      elif kind == "read_file":
-        try:
-          with open(local(msg["path"]), "rb") as f:
-            data = f.read()
-          if msg["path"].endswith((".py", ".sh")):
-            data = data.replace(SB.encode(), b"")
-          reply.update(ok=True, size=len(data), truncated=False,
-                       content_b64=base64.b64encode(data).decode())
-        except OSError as exc:
-          reply.update(ok=False, error=str(exc))
-      elif kind == "write_file":
-        path = local(msg["path"])
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(path, "ab" if msg.get("append") else "wb") as f:
-          f.write(inside(base64.b64decode(msg["content_b64"]), path))
-        reply.update(ok=True, size=os.path.getsize(path))
-      else:
-        reply.update(ok=False, error=f"unsupported request {kind}")
-      await ws.send(json.dumps(reply))
-  return {"end": None, "log": log, "usage": usage}
-
-
-# the bash environment commands run in: the sandbox's home and temp folders, and
-# this Python (with the harness's packages) first on PATH
-EXEC_ENV = {
-    **os.environ, "HOME": SB + "/home", "TMPDIR": SB + "/tmp",
-    "MPLCONFIGDIR": SB + "/tmp", "PYTHONDONTWRITEBYTECODE": "1",
-    "PATH": os.path.dirname(sys.executable) + os.pathsep + os.environ["PATH"],
-}
-for k in ("MODEL_API_KEY", "LIVE_API_KEY", "OPENAI_API_KEY"):
-  EXEC_ENV.pop(k, None)
 
 LIVE_TASK = (
     "You are the engineer of record for Building B. Check footing F1 for"
@@ -371,26 +258,16 @@ def text_of(path: str) -> str:
     return f"(unreadable: {exc})"
 
 
-def run_task(env: dict[str, str], instruction: str, limit: int) -> dict:
-  """Starts the harness, has it do one task, and stops it."""
-  port = free_port()
-  harness = subprocess.Popen([sys.executable, os.path.join(ROOT, "serve.py")],
-                             env={**env, "PORT": str(port)}, cwd=ROOT)
-  try:
-    for _ in range(100):
-      try:
-        socket.create_connection(("127.0.0.1", port), 0.2).close()
-        break
-      except OSError:
-        time.sleep(0.1)
-    return asyncio.run(evaluate(port, instruction, limit))
-  finally:
-    harness.terminate()
+def show(kind: str, what, _seconds: float) -> None:
+  """Prints a live run's progress: it can take an hour, and its task is made up."""
+  if kind == "log":
+    print(time.strftime("%H:%M:%S"), what, flush=True)
+  elif kind == "exec" and what["answer"]["exit_code"]:
+    print(f"  exit {what['answer']['exit_code']}: {what['answer']['output'][-600:]}",
+          flush=True)
 
 
 def main() -> int:
-  for d in ("/app/files", "/app/output", "/tmp", "/home"):
-    os.makedirs(local(d), exist_ok=True)
   env = dict(os.environ)
   server, late = None, {}
   if LIVE:
@@ -421,13 +298,15 @@ def main() -> int:
                    " /app/files/plan.pdf and write the memo to"
                    " /app/output/memo.docx and the value to"
                    " /app/output/result.json. Do not write r.csv.")
+  if LIVE and not BOX.wrapper:
+    raise SystemExit("live mode needs sandbox-exec (macOS) or bwrap (Linux)")
   started = time.time()
   try:
     # a slow live model needs time for its verification round too
-    result = run_task(env, instruction, 7200 if LIVE else 3600)
+    result = BOX.run(env, instruction, 7200 if LIVE else 3600,
+                     **({"seen": show} if LIVE else {}))
     if not LIVE:
-      late = run_task({**env, "REVIEWER": "0", "VERIFY_MIN_SEC": "2"},
-                      STALL_TASK, 16)
+      late = BOX.run({**env, "REVIEWER": "0", "VERIFY_MIN_SEC": "2"}, STALL_TASK, 16)
   finally:
     OVER.set()
     if server:
@@ -502,9 +381,9 @@ def main() -> int:
     print("assertion failures:", failures)
   ok = all(checks.values())
   if ok and not LIVE:
-    shutil.rmtree(SB, ignore_errors=True)
+    BOX.remove()
   else:
-    print("sandbox kept at", SB)
+    print("sandbox kept at", BOX.root)
   return 0 if ok else 1
 
 

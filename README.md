@@ -71,12 +71,15 @@ The next four (commit `2b4d9d9`, 5.3 hours each, same tasks and model) scored 0 
 | `.github/workflows/model-test.yml` | Checks that a GitHub runner can serve that model and that the harness works with it, on a small made-up task |
 | `.github/workflows/dev-eval.yml`, `ci/` | Dev runs on GitHub Actions: one job per task, with the model served on the runner, results encrypted before upload (`ci/collect.sh` fetches them) |
 | `tests/selftest/` | A made-up task and a scripted model for `dev-eval`'s self-test (tasks = `selftest`), which checks the workflow, the kit's grading and the encrypted results in minutes. Not part of the dev set. With model = `scripted`, a real task runs without a model, to see whether its own applications start and what `APP_SURVEY` finds in them |
-| `tests/mock_eval.py` | End-to-end test without Docker: a mock evaluator and a scripted model server run one task through probe, tools, images, verification, the reviewer and a rate-limit retry. With `--live` it uses a real model on a small synthetic footing check |
+| `tests/practice/`, `tests/run_practice.py` | Four practice tasks written for this repository, with graders, and the script that plays them with real models: anchors and pipes to size from documents that partly replace each other, a floor plan in DXF, and a request to answer with the project's own applications (a small MCP server). `tests/test_practice.py` checks that right work gets full marks and wrong work does not |
+| `.github/workflows/practice.yml` | Plays them with open models on a hosted API. No competition data goes there |
+| `tests/evaluator.py` | Plays the evaluator for `serve.py` in a local folder, without Docker |
+| `tests/mock_eval.py` | End-to-end test without Docker: a scripted model server takes one task through probe, tools, images, verification, the reviewer and a rate-limit retry. With `--live` it uses a real model on a small synthetic footing check |
 
 Run the tests with the packages from `requirements.txt` plus `reportlab`:
 
 ```bash
-for test in test_engtools test_cadtools test_checks test_context test_safety test_apps mock_eval; do python tests/$test.py; done
+for test in test_engtools test_cadtools test_checks test_context test_safety test_apps test_practice mock_eval; do python tests/$test.py; done
 ```
 
 To try a real model on any OpenAI-compatible endpoint, such as a local `llama-server`:
@@ -86,6 +89,12 @@ LIVE_BASE_URL=http://127.0.0.1:8080/v1 LIVE_MODEL=qwen4-35b-a3b LIVE_API_KEY=...
 ```
 
 The live task was written for this test and contains no competition data. It passes when the model finds the addendum that lowers the allowable bearing pressure and sizes F1 at 3.3 m (3.1 m if it misses the addendum). The model's commands run under `sandbox-exec` on macOS or `bwrap` on Linux, with no network access and no writes outside a temporary folder.
+
+The practice tasks show how the harness behaves with a stronger model than a laptop or a free runner can serve. Each hides what a real project hides: a value that a later e-mail replaced, an item that is out of scope, a limit that only the specification gives. A score is the share of the checks that pass, or 0 if the result is unsafe or unusable.
+
+```bash
+LIVE_BASE_URL=https://.../v1 LIVE_API_KEY=... python tests/run_practice.py --models "<model>" --configs "full base" --out ../practice
+```
 
 ## Running on the dev set
 

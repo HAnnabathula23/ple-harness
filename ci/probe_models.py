@@ -1,7 +1,7 @@
 """Asks hosted open models three small made-up questions: do they work here?
 
 For each model: does it stream, call a tool, go on from the tool's result and
-see a picture, and how fast does it write? The practice tasks (tests/practice.py)
+see a picture, and how fast does it write? The practice tasks (tests/run_practice.py)
 need the first three. No competition data is sent, and only the answers' sizes
 and times are printed.
 
