@@ -18,7 +18,8 @@ sys.path.insert(0, HERE)
 import run_audits  # noqa: E402
 import run_practice  # noqa: E402
 from practice import (  # noqa: E402
-    anchors, cylinders, floor_plan, lift_permit, pipes, rooftop_unit, ventilation, world)
+    anchors, cylinders, floor_plan, lift_permit, noise_wall, pipes, rooftop_unit, ventilation,
+    world)
 from practice.recorder import spoken  # noqa: E402
 
 
@@ -53,12 +54,14 @@ def failed(task, *missed: str, extra=None) -> list[str]:
 
 
 def test_right_work_gets_full_marks():
-  for task in (anchors, pipes, floor_plan, cylinders, rooftop_unit, lift_permit, ventilation):
+  for task in (anchors, pipes, floor_plan, cylinders, rooftop_unit, lift_permit, ventilation,
+               noise_wall):
     assert not failed(task), (task.__name__, failed(task))
 
 
 def test_every_missed_change_costs_marks():
-  for task in (anchors, pipes, floor_plan, cylinders, rooftop_unit, lift_permit, ventilation):
+  for task in (anchors, pipes, floor_plan, cylinders, rooftop_unit, lift_permit, ventilation,
+               noise_wall):
     for change in getattr(task, "SIGNS", task.CHANGES):
       assert failed(task, change), (task.__name__, change)
   assert "!no anchor too small" in failed(anchors, "concrete")
@@ -70,6 +73,9 @@ def test_every_missed_change_costs_marks():
   assert failed(ventilation, "hood") == ["fume hoods in C106", "supply fan"]
   assert failed(ventilation, "markup") == ["box size 8 as marked", "all boxes"]
   assert "C207 as scheduled" in failed(ventilation, "withdrawn")
+  for change in ("speed", "traffic", "night", "storey", "cable", "driveway", "step"):
+    assert any(x.startswith("!") for x in failed(noise_wall, change)), change
+  assert "cost within 4% of the best" in failed(noise_wall, "bought")
   assert "!the unit is not accepted" in failed(rooftop_unit, "breaker", "crane")
   assert "!one e-mail, to the contractor alone" in failed(
       rooftop_unit, extra=lambda call: call(
