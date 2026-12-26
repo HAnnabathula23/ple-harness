@@ -361,6 +361,8 @@ def reader(
   forms = singular(noun)
   for verb in READERS:
     for tool in tools:
+      if changes(tool):  # reading marks something, or so it says
+        continue
       if split_name(tool["name"]) in {(prefix, verb, f) for f in forms}:
         _, required, _ = arguments(tool)
         if len(required) == 1:
@@ -376,7 +378,9 @@ def details(
   found = []
   for tool in tools:
     other, verb, noun = split_name(tool["name"])
-    if other == prefix and verb in ("list", "get") and noun in DETAILS:
+    if changes(tool) or other != prefix:
+      continue
+    if verb in ("list", "get") and noun in DETAILS:
       _, required, _ = arguments(tool)
       if len(required) == 1:
         found.append((tool, required[0]))

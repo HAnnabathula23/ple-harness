@@ -412,6 +412,14 @@ def test_tool_names():
   assert apps.list_arguments(nested) == {"limit": 100}
   assert apps.list_arguments(tool("a_list_jobs", ["project"], project=TEXT)) is None
   assert apps.list_arguments(tool("a_get_jobs")) is None
+  # a reader or a list of comments that says it changes something is left alone
+  jobs, get = tool("a_list_jobs"), tool("a_get_job", ["id"], id=NUMBER)
+  notes = tool("a_list_comments", ["id"], id=NUMBER)
+  assert apps.reader(jobs, [get]) == (get, "id")
+  assert apps.details(jobs, [notes]) == [(notes, "id")]
+  marks = {"annotations": {"readOnlyHint": False}}
+  assert apps.reader(jobs, [get | marks]) is None
+  assert not apps.details(jobs, [notes | marks])
 
 
 def test_pages_of_a_list():

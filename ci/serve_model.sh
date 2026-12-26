@@ -3,12 +3,13 @@
 # no outside API: the kit's dataset terms and the competition FAQ allow a
 # self-hosted model, quantized builds included.
 #
-# Usage: MODEL_API_KEY=... ci/serve_model.sh <model> <folder> [quant]
+# Usage: MODEL_API_KEY=... [EFFORT=low] [DRAFT=1] ci/serve_model.sh <model> <folder> [quant]
 # e.g.   MODEL_API_KEY=$(openssl rand -hex 24) ci/serve_model.sh qwen4-35b-a3b ~/model
 #
-# Without a quant it takes the build that fits a 16 GB machine. It listens on
-# port 8080 on all addresses, since the kit's containers reach it over Docker's
-# bridge, and refuses calls without the key.
+# Without a quant it takes the build that fits a 16 GB machine. DRAFT=1 lets the
+# model guess several tokens ahead with the drafter its makers trained for it.
+# The server listens on port 8080 on all addresses, since the kit's containers
+# reach it over Docker's bridge, and refuses calls without the key.
 set -euo pipefail
 model=$1 dir=$2 quant=${3:-}
 : "${MODEL_API_KEY:?set MODEL_API_KEY to a random key}"
@@ -18,7 +19,7 @@ LLAMA_TAG=b13689
 # 96K tokens with an 8-bit cache take less memory than 64K at 16 bits
 CONTEXT=${CONTEXT:-98304}
 
-# Both models are Apache-2.0 mixtures of experts, which use about 3-4B of their
+# The first two are Apache-2.0 mixtures of experts, which use about 3-4B of their
 # weights per token. rev pins the files, so later runs use the same weights.
 case $model in
   qwen4-35b-a3b)
@@ -43,6 +44,7 @@ case $model in
     options=(--lazy-mode on -ot per_layer_token_embd=CPU
              --chat-template-kwargs "{\"reasoning_effort\": \"${EFFORT:-low}\"}"
              --temp 1.0 --top-p 0.95 --top-k 20)
+    [ "${DRAFT:-0}" = 0 ] || options+=(--spec-type draft-mtp)
     threads=(--threads 4)
     # The smallest builds sometimes loop; their maker advises this min-p and penalty.
     case $quant in
@@ -63,6 +65,33 @@ case $model in
              --chat-template-kwargs '{"preserve_thinking": true}'
              --temp 1.0 --top-p 0.95 --top-k 64)
     threads=(--threads 3 --threads-batch 4) ;;
+  inkling-2-mini)
+    # Also Apache-2.0. It runs half of its layers three times, so it uses 5.4B
+    # weights per token. UD-IQ3_XXS needs about 14 GB of memory.
+    repo=unsloth/Inkling-2-Mini-GGUF
+    rev=8078d149286eec7193795413b9e0643da6d11fa1
+    quant=${quant:-UD-IQ3_XXS}
+    files=("Inkling-2-Mini-$quant.gguf")
+    options=(--ctx-checkpoints 8
+             --chat-template-kwargs "{\"reasoning_effort\": \"${EFFORT:-low}\"}"
+             --temp 1.0 --top-p 1.0 --top-k 0 --min-p 0.0)
+    if [ "${DRAFT:-0}" != 0 ]; then
+      files+=(dspark-Inkling-2-Mini-Q8_0.gguf)
+      options+=(--model-draft "$dir/dspark-Inkling-2-Mini-Q8_0.gguf"
+                --spec-type draft-dspark --spec-draft-n-max 2)
+    fi
+    threads=(--threads 4) ;;
+  muse-glimmer-1.5-30b)
+    # Apache-2.0 and the strongest of its size, but every token uses all of its
+    # 30B weights. Only for ci/speed_test.py so far.
+    repo=ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF
+    rev=910b6e20c9764098ef08b708df2e2be98a3c8394
+    quant=${quant:-IQ2_XS}
+    files=("Muse-Glimmer-1.5-30B-GSQ-RCO-$quant.gguf")
+    options=(--ctx-checkpoints 8
+             --chat-template-kwargs "{\"reasoning_effort\": \"${EFFORT:-low}\"}"
+             --temp 1.0 --top-p 0.95)
+    threads=(--threads 4) ;;
   *) echo "unknown model: $model" >&2; exit 1 ;;
 esac
 # The fastest counts measured on GitHub's runner, where llama.cpp would use 2 of
