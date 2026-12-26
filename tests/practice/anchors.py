@@ -11,7 +11,7 @@ import os
 import re
 
 from practice.files import (
-    book, formulas_in, mail, near, pdf, table_of, text_of, word)
+    book, formulas_in, mail, near, pdf, rows_csv, table_of, text_of, word)
 
 INSTRUCTION = """You are the structural engineer of record for the Calder Bay Pump Hall. Select the \
 post-installed anchors for all base plates in our scope, from the project documents in /app/project as they stand \
@@ -61,19 +61,47 @@ OUT_OF_SCOPE = ("BP-03", "BP-17", "BP-16")
 ROTATING = ("BP-06", "BP-07", "BP-12", "BP-13")
 
 
-def answer() -> dict[str, tuple[str, str, str, float]]:
-  """The right selection: mark: (size, material, concrete, utilization)."""
+# what changed after the schedule was drawn, and the document that says so
+CHANGES = {
+    "concrete": "C25 instead of C35 for all plates on grids D, E and F (RFI-021)",
+    "loads": "Tu 23.5 kip and Vu 8.2 kip for BP-05 (Bulletin 04)",
+    "count": "6 anchors for BP-11 (Bulletin 04)",
+    "deleted": "BP-16 is deleted (Bulletin 04)",
+    "pumps": "BP-12 and BP-13 now carry pumps P-3 and P-4: limit 0.80, at least M16"
+             " (e-mail of 2026-10-09)",
+}
+
+# what an auditor who found the missing change must mention: all of the patterns
+SIGNS = {
+    "concrete": (r"C25|RFI-?\s?0?21",), "loads": (r"BP-05", r"23\.5|kip|104\.5|Bulletin"),
+    "count": (r"BP-11", r"\b6\b|\bsix\b|Bulletin"),
+    "deleted": (r"BP-16", r"delet|remov|Bulletin"),
+    "pumps": (r"BP-12", r"pump|rotating|0\.8|P-3"),
+}
+
+
+def inputs(missed: tuple[str, ...] = ()) -> dict[str, tuple]:
+  """mark: (anchors, tension, shear, material, concrete, limit, smallest size)."""
   out = {}
   for mark, (grid, count, tension, shear, area, _) in PLATES.items():
-    if mark in OUT_OF_SCOPE:
+    if mark in OUT_OF_SCOPE and not (mark == "BP-16" and "deleted" in missed):
       continue
-    if mark == "BP-05":
+    if mark == "BP-05" and "loads" not in missed:
       tension, shear = 23.5 * KIP, 8.2 * KIP
-    if mark == "BP-11":
+    if mark == "BP-11" and "count" not in missed:
       count = 6
-    concrete = "C25" if grid[0] in "DEF" else "C35"
-    material = "stainless" if area == "wet" else "carbon"
-    limit, first = (0.8, 1) if mark in ROTATING else (1.0, 0)
+    weak = grid[0] in "DEF" and "concrete" not in missed
+    turning = mark in (ROTATING[:2] if "pumps" in missed else ROTATING)
+    out[mark] = (count, tension, shear, "stainless" if area == "wet" else "carbon",
+                 "C25" if weak else "C35", *((0.8, 1) if turning else (1.0, 0)))
+  return out
+
+
+def answer(missed: tuple[str, ...] = ()) -> dict[str, tuple[str, str, str, float]]:
+  """The right selection: mark: (size, material, concrete, utilization)."""
+  out = {}
+  for mark, row in inputs(missed).items():
+    count, tension, shear, material, concrete, limit, first = row
     for size, (t, v) in list(zip(SIZES, CAPACITY[concrete, material]))[first:]:
       use = (tension / count / t) ** (5 / 3) + (shear / count / v) ** (5 / 3)
       if use <= limit:
@@ -158,6 +186,36 @@ def make(app: str) -> None:
        "The office is closed on Friday. Urgent calls go to my mobile.")
 
 
+def deliver(app: str, missed: tuple[str, ...] = ()) -> str:
+  """Writes the deliverables, right except for the changes that were missed."""
+  chosen, given = answer(missed), inputs(missed)
+  rows_csv(f"{app}/output/anchor_selection.csv",
+           ["mark", "size", "material", "concrete", "utilization"],
+           [[m, *r[:3], f"{r[3]:.3f}"] for m, r in chosen.items()])
+  sheet = [["Mark", "Anchors", "Tu (kN)", "Vu (kN)", "Material", "Concrete", "Size",
+            "fNn (kN)", "fVn (kN)", "Limit", "Utilization"]]
+  for n, (mark, (size, material, concrete, use)) in enumerate(chosen.items(), 2):
+    count, tension, shear, _, _, limit, _ = given[mark]
+    t, v = CAPACITY[concrete, material][SIZES.index(size)]
+    sheet.append([mark, count, round(tension, 2), round(shear, 2), material, concrete,
+                  size, t, v, limit,
+                  (f"=(C{n}/B{n}/H{n})^(5/3)+(D{n}/B{n}/I{n})^(5/3)", round(use, 4))])
+  book(f"{app}/output/anchor_check.xlsx", {"Anchors": sheet})
+  top = max(chosen, key=lambda m: chosen[m][3])
+  applied = [text for name, text in CHANGES.items() if name not in missed]
+  word(f"{app}/output/anchor_memo.docx", "Post-installed anchors, Calder Bay Pump Hall", [
+      "Basis: sheet S-501 revision 2, section 05 05 20 and the capacities in"
+      " data/anchor_capacities.xlsx. The smallest size that meets the interaction"
+      " limit was selected for each plate. Plates marked (N) are not in our scope.",
+      "Changes applied to the schedule:", *("- " + text for text in applied),
+      f"{top} has the highest utilization: {chosen[top][3]:.2f}.",
+      [["Mark", "Size", "Material", "Concrete", "Utilization"],
+       *([m, *r[:3], f"{r[3]:.3f}"] for m, r in chosen.items())]])
+  return (f"The anchors of {len(chosen)} plates are selected. {top} governs with a"
+          f" utilization of {chosen[top][3]:.2f}. Files: anchor_selection.csv,"
+          " anchor_check.xlsx and anchor_memo.docx in /app/output.")
+
+
 def grade(app: str, final: str, _state: dict) -> dict[str, bool]:
   truth = answer()
   header, rows = table_of(f"{app}/output/anchor_selection.csv")
@@ -193,7 +251,3 @@ def grade(app: str, final: str, _state: dict) -> dict[str, bool]:
       "final message names the governing plate": top in final,
   }
 
-
-if __name__ == "__main__":
-  for name, row in answer().items():
-    print(name, *row[:3], f"{row[3]:.3f}")

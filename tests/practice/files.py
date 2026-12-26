@@ -6,7 +6,9 @@ import csv
 import email.message
 import json
 import os
+import re
 import sys
+import zipfile
 from typing import Any
 
 import docx
@@ -60,13 +62,44 @@ def word(path: str, title: str, blocks: list[Any]) -> None:
 
 
 def book(path: str, sheets: dict[str, list[list[Any]]]) -> None:
-  wb = openpyxl.Workbook()
+  """Writes a workbook. A pair (formula, value) is a formula with its result."""
+  wb, results = openpyxl.Workbook(), []
   wb.remove(wb.active)
   for name, rows in sheets.items():
-    sheet = wb.create_sheet(name)
-    for row in rows:
-      sheet.append(row)
+    sheet, found = wb.create_sheet(name), {}
+    for r, row in enumerate(rows, 1):
+      sheet.append([c[0] if isinstance(c, tuple) else c for c in row])
+      found |= {sheet.cell(r, n).coordinate: c[1]
+                for n, c in enumerate(row, 1) if isinstance(c, tuple)}
+    results.append(found)
   wb.save(ready(path))
+  # openpyxl leaves the results out: add them, as a spreadsheet program would
+  with zipfile.ZipFile(path) as z:
+    parts = {n: z.read(n).decode() if n.endswith(".xml") else z.read(n)
+             for n in z.namelist()}
+  for n, found in enumerate(results, 1):
+    part = f"xl/worksheets/sheet{n}.xml"
+    for cell, value in found.items():
+      kind = ' t="str"' if isinstance(value, str) else ""
+      parts[part], done = re.subn(
+          rf'<c r="{cell}"([^>]*?)><f>(.*?)</f><v\s*(?:/>|></v>)',
+          lambda m, k=kind, v=value, c=cell: f'<c r="{c}"{m[1]}{k}><f>{m[2]}</f><v>{v}</v>',
+          parts[part])
+      if done != 1:
+        raise ValueError(f"{cell} was not found in {part}")
+  with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
+    for name, data in parts.items():
+      z.writestr(name, data)
+
+
+def rows_csv(path: str, header: list[str], rows: list[list[Any]]) -> None:
+  with open(ready(path), "w", encoding="utf-8", newline="") as f:
+    csv.writer(f).writerows([header, *rows])
+
+
+def write_json(path: str, data: Any) -> None:
+  with open(ready(path), "w", encoding="utf-8") as f:
+    json.dump(data, f, indent=1)
 
 
 def mail(path: str, sender: str, to: str, date: str, subject: str, text: str) -> None:

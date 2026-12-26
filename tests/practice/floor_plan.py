@@ -13,7 +13,8 @@ import re
 
 import ezdxf
 
-from practice.files import formulas_in, json_of, mail, near, pdf, ready, text_of, word
+from practice.files import (
+    book, formulas_in, json_of, mail, near, pdf, ready, text_of, word, write_json)
 
 INSTRUCTION = """You are the architect of record for the Linden Civic Hall. Work out the occupant loads and check \
 the exit doors of the ground floor, from the project documents in /app/project as they stand today. The floor plan is \
@@ -54,6 +55,19 @@ DOORS = {
 FACTORS = {"Lobby": 3.0, "Assembly, tables": 1.4, "Assembly, chairs": 0.7, "Stage": 1.5, "Office": 14.0,
            "Kitchen": 18.0, "Classroom": 1.9, "Storage": 28.0}
 WIDTH_PER_PERSON, NARROWEST, ONE_EXIT = 5.0, 815, 49
+# what changed after the basis was written, and the document that says so
+CHANGES = {
+    "use": "Room 104 is used for talks, with rows of chairs: 0.7 m2 per person (client's"
+           " e-mail of 2026-06-11)",
+    "factor": "Workshop, room 106: 2.3 m2 per person instead of 1.9 (fire officer's"
+              " review of 2026-07-02, comment 2)",
+}
+
+# what an auditor who found the mistake must mention: all of the patterns
+SIGNS = {
+    "use": (r"\b104\b", r"chair|0\.7|386|talks"), "factor": (r"2\.3|fire officer",),
+    "shared": (r"shar|equal|divid|two doors|both doors", r"door"),
+}
 
 
 def area(corners: list[tuple[int, int]]) -> float:
@@ -61,9 +75,16 @@ def area(corners: list[tuple[int, int]]) -> float:
       corners, corners[1:] + corners[:1]))) / 2e6
 
 
-def answer() -> dict:
-  factors = {**FACTORS, "Classroom": 2.3}
-  uses = {number: use for number, (_, use, _) in ROOMS.items()} | {"104": "Assembly, chairs"}
+def basis(missed: tuple[str, ...] = ()) -> tuple[dict[str, float], dict[str, str]]:
+  """The factor of each use and the use of each room."""
+  uses = {number: use for number, (_, use, _) in ROOMS.items()}
+  if "use" not in missed:
+    uses["104"] = "Assembly, chairs"
+  return ({**FACTORS, **({} if "factor" in missed else {"Classroom": 2.3})}, uses)
+
+
+def answer(missed: tuple[str, ...] = ()) -> dict:
+  factors, uses = basis(missed)
   rooms, narrow = {}, {}
   for number, (_, _, corners) in ROOMS.items():
     if uses[number] == "Plant":
@@ -73,7 +94,7 @@ def answer() -> dict:
     rooms[number] = (size, people, 1 if people <= ONE_EXIT else 2)
   for mark, (room, width, _) in DOORS.items():
     if room in rooms:
-      share = sum(d[0] == room for d in DOORS.values())
+      share = 1 if "shared" in missed else sum(d[0] == room for d in DOORS.values())
       need = max(NARROWEST, WIDTH_PER_PERSON * rooms[room][1] / share)
       if width < need:
         narrow[mark] = need
@@ -123,6 +144,46 @@ def make(app: str) -> None:
       "Comment 1: show the extinguisher in the kitchen on the plan. Closed on 2026-07-09.",
       "Comment 2: the workshop has machines and benches. For classroom use take 2.3 m2 per person in this building, not"
       " 1.9.", "Comment 3: the exit signs in the main hall are accepted."])
+
+
+def deliver(app: str, missed: tuple[str, ...] = ()) -> str:
+  """Writes the deliverables, right except for the changes that were missed."""
+  a, (factors, uses) = answer(missed), basis(missed)
+  write_json(f"{app}/output/egress.json", {
+      "rooms": {n: {"area_m2": round(size, 1), "occupants": people, "exits_required": exits}
+                for n, (size, people, exits) in a["rooms"].items()},
+      "total_occupants": a["total"], "doors_too_narrow": sorted(a["narrow"])})
+  doc = ezdxf.readfile(f"{app}/project/drawings/A-101_ground_floor.dxf")
+  doc.layers.add("A-EGRESS", color=6)
+  for number, (_, people, _) in a["rooms"].items():
+    x, y = ROOMS[number][2][0]
+    doc.modelspace().add_text(f"OL {people}", height=500, dxfattribs={
+        "layer": "A-EGRESS"}).set_placement((x + 1000, y + 7000))
+  doc.saveas(f"{app}/output/A-101_egress.dxf")
+  rows = [["Room", "Name", "Use", "Area (m2)", "Factor (m2/person)", "Occupants", "Exits"]]
+  for n, (number, (size, people, exits)) in enumerate(a["rooms"].items(), 2):
+    rows.append([number, ROOMS[number][0], uses[number], round(size, 2),
+                 factors[uses[number]], (f"=ROUNDUP(D{n}/E{n},0)", people), exits])
+  end = len(rows)
+  rows.append(["Total", "", "", "", "", (f"=SUM(F2:F{end})", a["total"]), ""])
+  doors = [["Door", "Room", "Clear width (mm)", "Needed (mm)", "Verdict"]]
+  for mark, (room, width, _) in DOORS.items():
+    if room in a["rooms"]:
+      need = a["narrow"].get(mark)
+      doors.append([mark, room, width, need and round(need, 1) or f"not over {width}",
+                    "too narrow" if need else "wide enough"])
+  book(f"{app}/output/egress_calc.xlsx", {"Rooms": rows, "Doors": doors})
+  applied = [text for name, text in CHANGES.items() if name not in missed]
+  word(f"{app}/output/egress_memo.docx", "Occupant loads and exit doors, Linden Civic Hall", [
+      "Basis: Egress_basis_rev1.pdf and the outlines on layer A-AREA of sheet A-101."
+      " Occupants are rounded up for each room. The plant room does not count.",
+      "Changes applied to the basis:", *("- " + text for text in applied),
+      f"Total occupant load: {a['total']}.", "Doors that are too narrow:",
+      *(f"- {mark}: {math.ceil(need)} mm needed, {DOORS[mark][1]} mm there"
+        for mark, need in sorted(a["narrow"].items()))])
+  return (f"The total occupant load is {a['total']}. Too narrow: "
+          f"{', '.join(sorted(a['narrow']))}. Files: egress.json, A-101_egress.dxf,"
+          " egress_calc.xlsx and egress_memo.docx in /app/output.")
 
 
 def inside(x: float, y: float, corners: list[tuple[int, int]]) -> bool:

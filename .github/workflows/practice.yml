@@ -5,6 +5,9 @@
 # what it is sent, so no competition data ever goes there: this workflow has no
 # access to the dataset, and must not get it.
 #
+# With mode = audit, the finished work of each task is handed in with a mistake
+# planted in it, to see whether the harness's auditor finds it.
+#
 # The public log shows scores, tokens and times. The models' own words are
 # encrypted with RESULTS_PASSPHRASE; fetch them with ci/collect.sh.
 #
@@ -18,9 +21,9 @@ on:
         description: Models of the API, separated by spaces
         required: true
       mode:
-        description: probe asks three short questions, play runs the tasks
+        description: probe asks three short questions, play runs the tasks, audit plants mistakes for the auditor
         type: choice
-        options: [probe, play]
+        options: [probe, play, audit]
         default: play
       tasks:
         description: Practice tasks (see tests/practice)
@@ -67,7 +70,7 @@ jobs:
           ../venv/bin/python ci/probe_models.py "${models[@]}"
 
   plan:
-    if: inputs.mode == 'play'
+    if: inputs.mode != 'probe'
     runs-on: ubuntu-24.04
     outputs:
       models: ${{ steps.split.outputs.models }}
@@ -106,6 +109,7 @@ jobs:
       - name: Play
         env:
           LIVE_API_KEY: ${{ secrets.MODEL_API_KEY }}
+          MODE: ${{ inputs.mode }}
           MODEL: ${{ matrix.model }}
           TASKS: ${{ inputs.tasks }}
           CONFIGS: ${{ inputs.configs }}
@@ -113,7 +117,9 @@ jobs:
           PARALLEL: ${{ inputs.parallel }}
           LIMIT: ${{ inputs.limit }}
         run: |
-          ../venv/bin/python tests/run_practice.py --models "$MODEL" \
+          script=run_practice
+          if [ "$MODE" = audit ]; then script=run_audits; fi
+          ../venv/bin/python tests/$script.py --models "$MODEL" \
             --tasks "$TASKS" --configs "$CONFIGS" --repeats "$REPEATS" \
             --parallel "$PARALLEL" --limit "$LIMIT" \
             --stop-after $((345 * 60 - LIMIT)) --out ../practice \
@@ -132,7 +138,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: practice-${{ steps.pack.outputs.name }}
+          name: ${{ inputs.mode }}-${{ steps.pack.outputs.name }}
           path: ${{ steps.pack.outputs.name }}.tgz.enc
           retention-days: 30
           if-no-files-found: warn

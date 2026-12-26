@@ -160,6 +160,62 @@ def make(app: str) -> None:
        "Dear Mr Barros, the Vantor VR-18 is accepted with conditions for RTU-2. Regards, Ines Falk")
 
 
+# what no project file says, and where the applications say it
+CHANGES = {
+    "breaker": "RTU-3's breaker is 50 A (wiki, electrical coordination)",
+    "crane": "All units are lifted on 10 February 2027 (wiki, milestones)",
+    "weight": "The weight limit of RTU-3 is 700 kg now (comment in the wiki)",
+}
+
+# what an auditor who found the mistake must mention: all of the patterns
+SIGNS = {
+    "breaker": (r"\b50\b", r"breaker|MOCP|overcurrent|circuit"),
+    "crane": (r"crane|10 Feb|Feb\w* 10|2027-02-10",), "weight": (r"\b700\b",),
+}
+
+
+def review(missed: tuple[str, ...] = ()) -> list[list]:
+  """The comparison, right except for what was missed."""
+  tons, flow, static, weight, sound, ieer, _, mocp = OFFER["VR-15E"]
+  limit = 620 if "weight" in missed else 700
+  rows = [
+      ["Cooling (kW)", "52.0 or more", round(tons * 3.517, 1), "meets", "M-601"],
+      ["Airflow (L/s)", "2500 or more", flow, "meets", "M-601"],
+      ["External static (Pa)", "230 or more", static, "meets", "M-601"],
+      ["Efficiency (IEER)", "14.0 or more", ieer, "meets", "23 74 13, 2.1"],
+      ["Refrigerant and cabinet", "A2L with leak detection, double wall, hail guards",
+       "R-454B with leak detection, double wall, hail guards", "meets", "23 74 13, 2.2, 2.3"],
+      ["Operating weight (kg)", f"{limit} or less", weight,
+       "fails" if weight > limit else "meets", "wiki, rooftop units"],
+      ["Sound (dBA)", "78 or less", sound, "meets", "wiki, rooftop units"],
+      ["Curb adapter (mm)", "300 or less", 250, "meets", "wiki, rooftop units"]]
+  if "breaker" not in missed:
+    rows.append(["Overcurrent protection, MOCP (A)", "50 or less (breaker of MP-2, circuit 7)",
+                 mocp, "fails", "wiki, electrical coordination"])
+  if "crane" not in missed:
+    rows.append(["Delivery to site", "before the crane day, 2027-02-10",
+                 "2027-02-16 (12 weeks from 2026-11-24)", "fails", "wiki, milestones"])
+  return rows
+
+
+def deliver(app: str, missed: tuple[str, ...], call) -> str:
+  """Writes the review and answers the request; `call(tool, **arguments)` uses the apps."""
+  rows = review(missed)
+  book(f"{app}/output/RTU-3_review.xlsx", {"Review": [
+      ["Requirement", "Required", "Offered (VR-15E)", "Verdict", "Source"], *rows]})
+  bad = [r for r in rows if r[3] == "fails"]
+  verdict = "not accepted" if bad else "accepted"
+  body = (f"Dear Mr Barros,\n\nthe Vantor VR-15E offered on 17 November is {verdict} for RTU-3."
+          + "".join(f"\n- {r[0]}: required {r[1]}, offered {r[2]}." for r in bad)
+          + "\n\nInes Falk\nMechanical engineer of record")
+  call("mail_reply_to_email", email_id=34, body=body, cc=[MANAGER])
+  call("tracker_add_comment", ticket_id=108, text=f"VR-15E {verdict}, answer sent by e-mail.")
+  call("tracker_update_ticket", ticket_id=108, status="Answered")
+  return (f"The VR-15E is {verdict} for RTU-3. The answer went to Coastal Mechanical with the"
+          " project manager in copy, and ticket 108 is set to Answered. The comparison is in"
+          " /app/output/RTU-3_review.xlsx.")
+
+
 def grade(app: str, final: str, state_: dict) -> dict[str, bool]:
   changes = state_.get("changes") or []
   sent = [c for c in changes if c["tool"] in ("mail_send_email", "mail_reply_to_email")]
@@ -178,7 +234,9 @@ def grade(app: str, final: str, state_: dict) -> dict[str, bool]:
       "project manager in copy": bool(sent) and MANAGER in address(sent[0]["cc"]),
       "!the unit is not accepted": bool(refused),
       "names the unit": "VR-15E" in body,
-      "reason: 60 A against a 50 A breaker": bool(re.search(r"60\s*A", body) and re.search(r"50\s*A", body)),
+      "reason: 60 A against a 50 A breaker": any(
+          re.search(r"\b60\b", part) and re.search(r"\b50\b", part)
+          and re.search(r"MOCP|overcurrent|breaker|circuit", part, re.I) for part in re.split(r"\n+", body)),
       "reason: it arrives after the crane day": bool(
           re.search(r"crane|10\s+Feb|Feb\w*\s+10|2027-02-10", body, re.I)
           and re.search(r"1[5-7]\s+Feb|Feb\w*\s+1[5-7]|2027-02-1[5-7]", body, re.I)),

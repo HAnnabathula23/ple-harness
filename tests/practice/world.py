@@ -1,8 +1,9 @@
 """A small MCP server with a project's wiki, tickets, mailbox and calendar.
 
-It stands in for the applications that some tasks bring along: about 30 tools
-with the usual names and arguments behind one address. Everything is kept in
-memory; `state["changes"]` lists every call that changed something.
+It stands in for the applications that some tasks bring along: 27 tools with the
+usual names and arguments, and 112 more of applications that hold nothing, all
+behind one address. Everything is kept in memory; `state["changes"]` lists every
+call that changed something.
 """
 
 from __future__ import annotations
@@ -15,6 +16,12 @@ from typing import Any
 
 TEXT, NUMBER = {"type": "string"}, {"type": "integer"}
 MANY = {"type": "array", "items": {"type": "string"}}
+# applications that are there, as in a real office, but have nothing in them
+EMPTY = {
+    "contacts": "contacts", "chat": "messages", "forms": "forms", "billing": "invoices",
+    "files": "folders", "photos": "albums", "crm": "leads", "board": "drawings",
+    "survey": "questionnaires", "assets": "assets", "time": "timesheets",
+    "stock": "items", "code": "repositories", "bookings": "rooms"}
 
 
 def pick(record: dict[str, Any], *names: str) -> dict[str, Any]:
@@ -162,6 +169,22 @@ class World:
                                   lambda event_id: edit(
                                       events, "calendar_delete_event", event_id, deleted=True)),
     }
+
+    for app, things in EMPTY.items():
+      one, number = things.removesuffix("s"), {"id": NUMBER}
+      nothing = lambda t=things, **_: {t: []}  # noqa: E731
+
+      def missing(id, one=one, **_):  # noqa: A002
+        raise ValueError(f"there is no {one} with the id {id}")
+
+      self.tools |= {
+          f"{app}_list_{things}": (f"Lists the {things}.", {"limit": NUMBER}, [], nothing),
+          f"{app}_search_{things}": (f"Searches the {things}.", {"query": TEXT}, ["query"], nothing),
+          f"{app}_create_{one}": (
+              f"Creates a {one}.", {"name": TEXT, "text": TEXT}, ["name"],
+              lambda name, text="", t=f"{app}_create_{one}": change(t, id=1, new={"name": name, "text": text})),
+          **{f"{app}_{verb}_{one}": (f"{verb.capitalize()}s a {one}.", number, ["id"], missing)
+             for verb in ("get", "update", "delete", "export", "archive")}}
 
   def answer(self, asked: dict[str, Any]) -> dict[str, Any] | None:
     """Answers one JSON-RPC message; None if it wants no answer."""

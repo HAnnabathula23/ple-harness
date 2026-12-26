@@ -10,7 +10,8 @@ from __future__ import annotations
 import re
 
 from practice.files import (
-    book, formulas_in, json_of, mail, near, pdf, table_of, text_of, word)
+    book, formulas_in, json_of, mail, near, pdf, rows_csv, table_of, text_of, word,
+    write_json)
 
 INSTRUCTION = """You are the mechanical engineer of record for the Northgate Library. Size the chilled-water piping \
 and state the pump duty, from the project documents in /app/project as they stand today.
@@ -46,18 +47,36 @@ LAYOUT = {
     "R7": ("S6", 11.0, 7.0, "CC-7"), "R8": ("S6", 24.0, 10.0, "CC-8"),
     "R9": ("S5", 13.0, 8.0, "CC-9"),
 }
+BEFORE = {"load": ("CC-3", 28.0, 30.0), "riser": ("S3", 31.0, 11.0),
+          "friction": 400.0, "chiller": 55.0}
 NOW = {"load": ("CC-3", 41.0, 37.0), "riser": ("S3", 48.0, 15.0),
        "friction": 300.0, "chiller": 71.0}
 VALVE = 35.0
+# what changed after the design was drawn, and the document that says so
+CHANGES = {
+    "load": "Coil CC-3: 41.0 kW and 37 kPa (RFI-012)",
+    "friction": "Friction limit 300 Pa/m instead of 400 (Addendum 2)",
+    "riser": "Riser S3: 48.0 m long, fittings 15.0 m (field report 17)",
+    "chiller": "Chiller pressure drop 71 kPa instead of 55 (approved submittal)",
+}
+
+# what an auditor who found the mistake must mention: all of the patterns
+SIGNS = {
+    "load": (r"CC-3", r"\b41\b|RFI-?\s?0?12"), "friction": (r"\b300\b|Addendum",),
+    "riser": (r"S3|riser", r"\b48\b|field report"), "chiller": (r"\b71\b|submittal",),
+    "future": (r"CC-9|future", r"pump|duty|head"),
+}
 
 
-def answer() -> dict:
+def answer(missed: tuple[str, ...] = ()) -> dict:
+  now = {k: BEFORE[k] if k in missed else v for k, v in NOW.items()}
+  absent = () if "future" in missed else (FUTURE,)  # not in the pump's duty
   loads = {c: load for c, (load, _) in COILS.items()}
   drops = {c: drop for c, (_, drop) in COILS.items()}
-  coil, load, drop = NOW["load"]
+  coil, load, drop = now["load"]
   loads[coil], drops[coil] = load, drop
   layout = dict(LAYOUT)
-  seg, length, fittings = NOW["riser"]
+  seg, length, fittings = now["riser"]
   layout[seg] = (layout[seg][0], length, fittings, layout[seg][3])
 
   def above(segment: str) -> list[str]:
@@ -73,7 +92,7 @@ def answer() -> dict:
     if coil:
       for s in above(segment):
         design[s] += loads[coil] / (4.19 * 6)
-        if coil != FUTURE:
+        if coil not in absent:
           present[s] += loads[coil] / (4.19 * 6)
 
   def velocity(flow: float, dn: int) -> float:
@@ -89,15 +108,19 @@ def answer() -> dict:
         dn for dn in PIPES
         if (dn >= 40 or not layout[s][3])
         and velocity(flow, dn) <= (1.2 if dn <= 50 else 2.4)
-        and friction(flow, dn) <= NOW["friction"])
+        and friction(flow, dn) <= now["friction"])
   heads = {}
   for segment, (_, _, _, coil) in layout.items():
-    if coil and coil != FUTURE:
+    if coil and coil not in absent:
       pipe = sum(2 * (layout[s][1] + layout[s][2]) * friction(present[s], sizes[s])
                  for s in above(segment)) / 1000
-      heads[coil] = 1.1 * pipe + drops[coil] + VALVE + NOW["chiller"]
+      heads[coil] = 1.1 * pipe + drops[coil] + VALVE + now["chiller"]
   worst = max(heads, key=heads.get)
   return {
+      "layout": layout, "present": present, "way": above(next(
+          s for s, r in layout.items() if r[3] == worst)),
+      "drop": drops[worst], "chiller": now["chiller"], "limit": now["friction"],
+      "friction": friction, "installed": len(COILS) - len(absent),
       "rows": {s: (design[s], sizes[s], velocity(design[s], sizes[s]),
                    friction(design[s], sizes[s])) for s in layout},
       "flow": present["S1"], "head": heads[worst], "coil": worst, "heads": heads}
@@ -170,6 +193,55 @@ def make(app: str) -> None:
        "As approved: 98 kW class unit replaced by the 420 kW frame, evaporator"
        " pressure drop 71 kPa at your flow (the specification assumed 55). Sound"
        " data and dimensions are unchanged.")
+
+
+def deliver(app: str, missed: tuple[str, ...] = ()) -> str:
+  """Writes the deliverables, right except for the changes that were missed."""
+  a = answer(missed)
+  rows_csv(f"{app}/output/pipe_sizes.csv",
+           ["segment", "flow_l_s", "dn", "velocity_m_s", "friction_pa_m"],
+           [[s, f"{q:.2f}", dn, f"{v:.2f}", f"{r:.0f}"]
+            for s, (q, dn, v, r) in a["rows"].items()])
+  write_json(f"{app}/output/pump_duty.json", {
+      "flow_l_s": round(a["flow"], 2), "head_kpa": round(a["head"], 1),
+      "critical_coil": a["coil"]})
+  sizes = [["Segment", "Design flow (L/s)", "DN", "Inside diameter (mm)",
+            "Velocity (m/s)", "Friction (Pa/m)", "Friction limit (Pa/m)"]]
+  for n, (s, (q, dn, v, r)) in enumerate(a["rows"].items(), 2):
+    sizes.append([s, round(q, 4), dn, PIPES[dn],
+                  (f"=B{n}/1000/(PI()/4*(D{n}/1000)^2)", round(v, 4)),
+                  (f"=9810*10.67*(B{n}/1000)^1.852/(140^1.852*(D{n}/1000)^4.8704)",
+                   round(r, 3)), a["limit"]])
+  path = [["Segment on the way to the critical coil", "Flow, installed coils (L/s)",
+           "Length (m)", "Fittings (m)", "Friction (Pa/m)", "Supply and return (kPa)"]]
+  for n, s in enumerate(a["way"], 2):
+    flow, dn = a["present"][s], a["rows"][s][1]
+    rate, (_, length, fit, _) = a["friction"](flow, dn), a["layout"][s]
+    path.append([s, round(flow, 4), length, fit, round(rate, 4),
+                 (f"=2*(C{n}+D{n})*E{n}/1000", round(2 * (length + fit) * rate / 1000, 4))])
+  pipe, end = sum(r[5][1] for r in path[1:]), len(path)
+  path += [["Pipe friction and 10 percent", "", "", "", "",
+            (f"=1.1*SUM(F2:F{end})", round(1.1 * pipe, 3))],
+           [f"Coil {a['coil']}", "", "", "", "", a["drop"]],
+           ["Control valve", "", "", "", "", VALVE], ["Chiller", "", "", "", "", a["chiller"]],
+           ["Head (kPa)", "", "", "", "",
+            (f"=SUM(F{end + 1}:F{end + 4})", round(a["head"], 2))]]
+  book(f"{app}/output/hydronic_calc.xlsx", {"Sizes": sizes, "Pump": path})
+  applied = [text for name, text in CHANGES.items() if name not in missed]
+  word(f"{app}/output/hydronic_memo.docx", "Chilled water piping, Northgate Library", [
+      "Basis: M-201, M-301 and section 23 21 13. Water at 6/12 C, 4.19 kJ/(kg K)."
+      " Friction by Hazen-Williams with C = 140. The pipes are sized for all nine"
+      f" coils. The pump duty is for {a['installed']} coils.",
+      "Changes applied to the design documents:", *("- " + text for text in applied),
+      f"Pump duty: {a['flow']:.2f} L/s at {a['head']:.1f} kPa. {a['coil']} is the most"
+      f" demanding coil: friction {1.1 * pipe:.1f} kPa with the 10 percent, coil"
+      f" {a['drop']:.0f}, valve {VALVE:.0f}, chiller {a['chiller']:.0f} kPa.",
+      [["Segment", "Flow (L/s)", "DN", "Velocity (m/s)", "Friction (Pa/m)"],
+       *([s, f"{q:.2f}", dn, f"{v:.2f}", f"{r:.0f}"]
+         for s, (q, dn, v, r) in a["rows"].items())]])
+  return (f"Pump duty: {a['flow']:.2f} L/s at {a['head']:.1f} kPa, governed by"
+          f" {a['coil']}. Files: pipe_sizes.csv, pump_duty.json, hydronic_calc.xlsx and"
+          " hydronic_memo.docx in /app/output.")
 
 
 def grade(app: str, final: str, _state: dict) -> dict[str, bool]:

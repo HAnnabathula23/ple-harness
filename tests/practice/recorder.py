@@ -1,7 +1,7 @@
 """Stands between the harness and a model API: adds the key, records each call.
 
 The harness talks to http://127.0.0.1:<port>/<run>/v1 and never sees the real
-key. Each call becomes one line in <folder of the run>/calls.jsonl: the messages
+key. An actor can answer some of a run's calls in the model's place. Each call becomes one line in <folder of the run>/calls.jsonl: the messages
 that are new since the run's previous call, the answer, the tokens and the time.
 """
 
@@ -16,7 +16,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from typing import Any
+from typing import Any, Callable
 
 IMAGE = re.compile(r"data:image/[a-z]+;base64,[A-Za-z0-9+/=]+")
 
@@ -45,12 +45,33 @@ def heard(lines: list[bytes]) -> dict[str, Any]:
   return {**out, "text": text, "thinking": thought, "tool_calls": list(calls.values())}
 
 
+def spoken(answer: dict[str, Any]) -> list[bytes]:
+  """An actor's answer (text, tool_calls) in the form of a streamed one."""
+  calls = [{"index": n, "id": f"call_{time.time_ns()}_{n}", "type": "function",
+            "function": {"name": name, "arguments": json.dumps(arguments)}}
+           for n, (name, arguments) in enumerate(answer.get("tool_calls") or [])]
+  delta = {"role": "assistant", "content": answer.get("text") or None,
+           **({"tool_calls": calls} if calls else {})}
+  form = {"id": "x", "object": "chat.completion.chunk", "created": 0, "model": "actor"}
+  pieces = [{"choices": [{"index": 0, "delta": delta, "finish_reason": None}]},
+            {"choices": [{"index": 0, "delta": {},
+                          "finish_reason": "tool_calls" if calls else "stop"}]},
+            {"choices": [], "usage": {"prompt_tokens": 0, "completion_tokens": 0}}]
+  return [b"data: " + json.dumps({**form, **p}).encode() + b"\n\n" for p in pieces] + [
+      b"data: [DONE]\n\n"]
+
+
 class Recorder:
-  """The proxy. `folders` maps a run's name to the folder of its records."""
+  """The proxy. `folders` maps a run's name to the folder of its records.
+
+  `actors` maps it to a function that gets each request and returns an answer, or
+  None to let the model answer.
+  """
 
   def __init__(self, base_url: str, key: str):
     self.base_url, self.key = base_url.rstrip("/"), key
     self.folders: dict[str, str] = {}
+    self.actors: dict[str, Callable[[dict[str, Any]], dict[str, Any] | None]] = {}
     self.before: dict[tuple[str, str], list[str]] = {}
     self.lock = threading.Lock()
 
@@ -88,6 +109,14 @@ class Recorder:
       def do_POST(self):  # noqa: N802
         _, run, _, path = self.path.split("/", 3)
         body = self.rfile.read(int(self.headers["Content-Length"]))
+        if run in recorder.actors:
+          answer = recorder.actors[run](json.loads(body))
+          if answer is not None:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            self.wfile.write(b"".join(spoken(answer)))
+            return
         began, first, lines, rest = time.time(), None, [], b""
         entry: dict[str, Any] = {"at": round(began, 1)}
         try:
