@@ -46,9 +46,10 @@ jobs:
           uv pip install --python ../venv/bin/python -r requirements.txt reportlab
       - name: Unit and scripted tests
         run: |
-          ../venv/bin/python tests/test_engtools.py
-          ../venv/bin/python tests/test_checks.py
-          ../venv/bin/python tests/mock_eval.py
+          for test in test_engtools test_checks test_cadtools test_context mock_eval; do
+            echo "== $test"
+            ../venv/bin/python tests/$test.py
+          done
       - name: Serve the model
         env:
           MODEL: ${{ inputs.model }}
@@ -68,7 +69,7 @@ jobs:
           # a copy, so the committed submission.yaml keeps the Stage 2 model
           cp -a . ../entry-dev
           python3 ci/dev_config.py ../entry-dev/submission.yaml \
-            --model "$MODEL" --env "COMPACT_AT_TOKENS=44000 MAX_OUTPUT_TOKENS=12000"
+            --model "$MODEL" --env "COMPACT_AT_TOKENS=70000 MAX_OUTPUT_TOKENS=12000"
           (umask 077; echo "MODEL_API_KEY=$MODEL_API_KEY" > ../local.env)
           cd ../ple
           uv run python -m kit validate "$GITHUB_WORKSPACE"
@@ -80,7 +81,7 @@ jobs:
         env:
           LIVE_BASE_URL: http://127.0.0.1:8080/v1
           LIVE_MODEL: ${{ inputs.model }}
-          COMPACT_AT_TOKENS: "44000"
+          COMPACT_AT_TOKENS: "70000"
           MAX_OUTPUT_TOKENS: "12000"
           REASONING_EFFORT: default
           AUDIT_TURNS: "4"

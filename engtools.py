@@ -18,7 +18,8 @@ The task container may not have PDF, Office or image libraries, so the harness
 reads a file's bytes over the serve protocol and converts them here:
 
 - `to_text(name, data, ...)`: PDF, Word, Excel, PowerPoint, e-mail and plain
-  text files as text, page by page or sheet by sheet.
+  text files as text, page by page or sheet by sheet; DXF drawings as tables
+  (cadtools.py); zip archives file by file.
 - `render(name, data, ...)`: PDF pages or images as PNG data URLs for a vision
   model, with an optional crop to zoom into part of a drawing.
 - `markdown_to_docx(text)` and `sheets_to_xlsx(spec)`: real Office files from
@@ -37,11 +38,14 @@ import email.policy
 import io
 import json
 import re
+import zipfile
 from typing import Any
+
+import cadtools
 
 TEXT_EXT = {
     ".txt", ".md", ".csv", ".tsv", ".json", ".yaml", ".yml", ".py", ".xml",
-    ".html", ".htm", ".ifc", ".dxf", ".log", ".ini", ".cfg", ".toml", ".sql",
+    ".html", ".htm", ".ifc", ".log", ".ini", ".cfg", ".toml", ".sql",
     ".tex", ".js", ".ts", ".sh", ".inp", ".out", ".dat", ".fds", ".csv~",
 }
 IMAGE_EXT = {".png", ".jpg", ".jpeg", ".gif", ".bmp", ".tif", ".tiff", ".webp"}
@@ -285,6 +289,59 @@ def eml_text(data: bytes) -> str:
   return "\n".join(out)
 
 
+# characters shown of each file in an archive, unless one is asked for
+ZIP_MEMBER_CHARS = 6000
+ZIP_MEMBERS = 40
+ZIP_MEMBER_BYTES = 30_000_000
+
+
+def zip_text(
+    data: bytes,
+    only: str | None = None,
+    max_rows: int = 400,
+    skip: frozenset[int] | set[int] = frozenset(),
+) -> str:
+  """Lists an archive's files and shows the text of each.
+
+  Args:
+    data: The archive's bytes.
+    only: One file of the archive to show in full; default the start of each.
+    max_rows: For workbooks and drawings inside it.
+    skip: CRC-32 of files whose content the reader has already.
+
+  Returns:
+    The list of files, then their texts.
+  """
+  with zipfile.ZipFile(io.BytesIO(data)) as z:
+    files = [i for i in z.infolist() if not i.is_dir()]
+    if only:
+      files = [i for i in files if only in (i.filename, i.filename.split("/")[-1])]
+      if not files:
+        names = ", ".join(z.namelist()[:100])
+        return f"the archive has no file {only}; it holds: {names}"
+    out = [f"[zip archive, {len(files)} files]"] + [
+        f"{i.filename} ({i.file_size} bytes)" for i in files[:300]
+    ]
+    for i in files[:ZIP_MEMBERS]:
+      kind = ext(i.filename)
+      if i.CRC in skip or kind in IMAGE_EXT or i.file_size > ZIP_MEMBER_BYTES:
+        continue
+      if kind in (".zip", ".ifc"):
+        text = "(unpack it to read it)"
+      else:
+        try:
+          text = to_text(i.filename, z.read(i), max_rows=max_rows)
+        except Exception as exc:  # pylint: disable=broad-exception-caught
+          text = f"(unreadable: {type(exc).__name__}: {exc})"
+      if not only and len(text) > ZIP_MEMBER_CHARS:
+        text = text[:ZIP_MEMBER_CHARS] + (
+            f'\n[... {len(text) - ZIP_MEMBER_CHARS} more characters: read it with'
+            f' sheet="{i.filename}"]'
+        )
+      out += ["", f"=== {i.filename} ===", text]
+  return "\n".join(out)
+
+
 def to_text(
     name: str,
     data: bytes,
@@ -299,8 +356,9 @@ def to_text(
     name: File name or path (its extension picks the converter).
     data: The file's bytes.
     pages: For PDFs, which pages ("1-5,9"); default the first 40.
-    sheet: For workbooks, one sheet's name; default all.
-    max_rows: For workbooks, rows shown per sheet.
+    sheet: For workbooks, one sheet's name; for drawings, one layer's name;
+      for archives, one file's name; default all.
+    max_rows: For workbooks, rows shown per sheet; for drawings, per table.
     formulas: For workbooks, show formulas instead of saved values.
 
   Returns:
@@ -317,6 +375,10 @@ def to_text(
     return pptx_text(data)
   if kind == ".eml":
     return eml_text(data)
+  if kind == ".dxf":
+    return cadtools.dxf_text(data, sheet, max_rows)
+  if kind == ".zip":
+    return zip_text(data, sheet, max_rows)
   if kind in IMAGE_EXT:
     return f"{name} is an image ({len(data)} bytes): look at it with view_pages"
   if kind in (".xls", ".doc", ".ppt", ".odt", ".ods", ".odp", ".dwg"):

@@ -69,6 +69,7 @@ import time
 import types
 from typing import Any
 
+import cadtools
 import checks
 import engtools
 import openai
@@ -106,25 +107,31 @@ WRAP_TURNS = 12
 # verification is skipped when less than this much time is left beyond the
 # finish margin
 VERIFY_MIN_SEC = int(os.environ.get("VERIFY_MIN_SEC", "600") or 0)
-# image messages kept in the conversation (older ones become a note)
-IMAGE_KEEP = 3
+# page images the conversation may hold. One more turns all but the latest
+# into a note at once: removing them one by one would change the start of the
+# prompt every time, and the endpoint would read (and bill) the rest again.
+IMAGE_MAX = 12
 # a rough token cost of one page image, for context accounting
 IMAGE_TOKENS = 1600
-# turns at which the harness checks that some deliverable has been written
+# turns, and shares of the task's time, at which the harness checks that a first
+# version of the deliverables exists: a task with no file scores 0
 DELIVERABLE_CHECK_TURNS = (40, 80)
+DELIVERABLE_CHECK_TIMES = (0.35, 0.6, 0.8)
+# share of the task's time after which the agent is told to finish
+LAST_CALL = 0.87
 # largest file the document tools fetch from the task container
 MAX_FETCH_BYTES = 80_000_000
 # documents search_documents covers, and its limits
 INDEX_EXT = {
     ".pdf", ".docx", ".docm", ".xlsx", ".xlsm", ".pptx", ".eml", ".txt",
-    ".md", ".html", ".htm", ".csv",
+    ".md", ".html", ".htm", ".csv", ".dxf",
 }
 INDEX_FILES = 250
 INDEX_FILE_BYTES = 30_000_000
 INDEX_SEC = 240
 # project files worth telling the agent it never opened
 PROJECT_EXT = INDEX_EXT | {
-    ".doc", ".xls", ".ppt", ".msg", ".dxf", ".dwg", ".ifc", ".json", ".xml",
+    ".doc", ".xls", ".ppt", ".msg", ".dwg", ".ifc", ".json", ".xml",
     ".png", ".jpg", ".jpeg", ".tif", ".tiff",
 }
 # produced files the harness checks, and the largest it opens
@@ -152,16 +159,31 @@ RESPONSES_ONLY = re.compile(
 # (marked()); other models cache on their own.
 CACHE_MARK = "claude" in MODEL.lower()
 COMPACT_AT_TOKENS = int(os.environ.get("COMPACT_AT_TOKENS", "150000"))
+# ple-harness: one deep trim instead of many shallow ones, since after each the
+# endpoint reads everything behind the first change again, uncached. A trim cuts
+# old tool results until the prompt is at COMPACT_TO of the threshold. If that
+# would still leave more than NOTES_ABOVE of it, the model writes notes, which
+# replace the older turns.
+COMPACT_TO = float(os.environ.get("COMPACT_TO", "0.5") or 0.5)
+NOTES_ABOVE = max(0.65, COMPACT_TO)
 # characters of produced files the reviewer gets, and of tool results it may
 # collect: about half of the context the agent itself may use
 REVIEW_CHARS = min(60_000, COMPACT_AT_TOKENS)
 AUDIT_CHARS = min(400_000, COMPACT_AT_TOKENS * 2)
-TOOL_RESULT_CHARS = 30_000
+# at most about a tenth of the context in one tool result
+TOOL_RESULT_CHARS = min(30_000, COMPACT_AT_TOKENS * 2 // 5)
 # MCP tools are offered as functions up to this many characters of JSON in all
 DIRECT_MCP_CHARS = 40_000
 # functions one request may offer (OpenAI's limit), the built-in four included
 MAX_TOOLS = 128
-KEEP_RECENT_RESULTS = 12
+# the newest tool results stay whole while cutting older ones makes enough room
+KEEP_RECENT_RESULTS = 4
+# a cut tool result keeps CUT_TO characters; shorter ones than CUT_ABOVE stay
+CUT_ABOVE = 600
+CUT_TO = 400
+CUT_NOTE = (
+    "\n[... removed to save context; run the tool again if needed ...]"
+)
 FINISH_MARGIN_SEC = 180
 RETRY_WAITS = (5, 15, 30, 60, 120)
 # ple-harness: after RETRY_WAITS, keep retrying rate limits, overloads and
@@ -296,10 +318,10 @@ When the work is done, answer without calling a tool: a short report a reviewer 
 deliverable's path, the key results and decisions with their basis, and any assumptions or open items. That answer \
 is graded together with your files."""
 
-DOC_TOOLS_NOTE = """, read_document (PDF, Word, Excel, PowerPoint and e-mail files as text), search_documents (find \
-a word, tag, clause or value across all project documents), write_office (real .docx and .xlsx files from Markdown or \
-rows) and notes (your checklist and findings, kept when old turns are \
-removed){vision}"""
+DOC_TOOLS_NOTE = """, read_document (PDF, Word, Excel, PowerPoint and e-mail files as text; DXF drawings and IFC \
+models as tables, so try it before you write a parser), search_documents (find a word, tag, clause or value across all \
+project documents), write_office (real .docx and .xlsx files from Markdown or rows) and notes (your checklist and \
+findings, kept when old turns are removed){vision}"""
 
 VISION_NOTE = """, and view_pages, which shows PDF pages or images as pictures (crop to zoom into part of a \
 drawing)"""
@@ -387,8 +409,17 @@ applications, so do not report it as missing. No praise. If nothing is wrong, an
 500 words."""
 
 DELIVERABLE_NUDGE = (
-    "\n[harness: no file at the paths the task names has been written yet."
-    " Write a first complete version of each deliverable soon, then improve it.]"
+    "[harness] {gone}{missing} A missing deliverable scores nothing, while a"
+    " first version can score and can be improved. In your next steps, write a"
+    " complete first version of every file the task asks for, from what you"
+    " know now, and state the assumptions you had to make. Then use the time"
+    " left to check and improve it."
+)
+
+LAST_CALL_PROMPT = (
+    "[harness] The time is nearly used up (about {minutes} min left). Stop"
+    " exploring. Make sure every file the task asks for is written, complete"
+    " and at the right path, then reply with your final report (no tool call)."
 )
 
 BUDGET_PROMPT = (
@@ -457,9 +488,15 @@ The task also offers its own tools, listed below by server. Call mcp_find to see
 to run it.""" + MCP_FILES + """
 {catalog}"""
 
-SUMMARY_PROMPT = """The conversation is getting long, so the earlier turns will be removed. Write notes that let you \
-continue without them: what the task requires, what you found in the files, every file you created or changed (with \
-its path and state), the numbers and decisions so far, and what remains to do. Be specific."""
+SUMMARY_PROMPT = """The conversation is getting long, so the earlier turns will be removed. Do not call a tool. Write \
+notes that let you continue without them:
+- what the task requires;
+- what you found in the files: every requirement, limit, factor, dimension and number you still need, with its unit and \
+the document, clause, table or sheet it comes from, and which revision governs;
+- how to get at the data: the commands and code that worked, and what failed;
+- every file you created or changed, with its path and state;
+- the results and decisions so far, and what remains to do.
+Be specific: whatever you leave out has to be read again."""
 
 
 def tool(
@@ -562,7 +599,12 @@ DOC_TOOL_DEFS = [
         "Read a file from the task container as text: PDF (page by page, the"
         " first 40 pages unless you pass pages), Word .docx (headings, tables"
         " and comments), Excel .xlsx (sheet by sheet, with row numbers),"
-        " PowerPoint .pptx, e-mail .eml, or any text file.",
+        " PowerPoint .pptx, e-mail .eml, or any text file. A DXF drawing comes"
+        " as tables by layer: texts, dimensions, blocks, closed outlines with"
+        " their areas, lines and circles. An IFC model comes as tables by"
+        " element type: section, end points, extents, storey and material,"
+        " after its storeys and grid axes. A .zip lists its files and shows"
+        " the start of each.",
         ["path"],
         path={"type": "string"},
         pages={
@@ -571,11 +613,17 @@ DOC_TOOL_DEFS = [
         },
         sheet={
             "type": "string",
-            "description": "Workbook: read only this sheet.",
+            "description": (
+                "Read only this sheet of a workbook, this layer of a DXF"
+                " drawing, this element type of an IFC model (e.g. IfcBeam,"
+                " with its property sets), or this file of a .zip."
+            ),
         },
         max_rows={
             "type": "integer",
-            "description": "Workbook: rows shown per sheet (default 400).",
+            "description": (
+                "Workbook, DXF or IFC: rows shown per table (default 400)."
+            ),
         },
         formulas={
             "type": "boolean",
@@ -623,7 +671,8 @@ DOC_TOOL_DEFS = [
 SEARCH_TOOL = tool(
     "search_documents",
     "Search the text of all the project's documents at once (PDF, Word, Excel,"
-    " PowerPoint, e-mail, text) and get the matching lines with their file and"
+    " PowerPoint, e-mail, text, and the labels in DXF drawings) and get the"
+    " matching lines with their file and"
     " page or sheet. Use it to find every place that mentions a tag, a clause,"
     " a material or a limit, and to look for revisions that change it. Scanned"
     " pages and drawings without a text layer are not covered.",
@@ -661,6 +710,11 @@ PATH_RE = re.compile(
     r"(?<![\w./-])(/(?:app|filesystem|workdir|workspace|data|output|outputs"
     r"|home|mnt|srv|project|task)(?:/[^\s`'\"<>()\[\]{},;|*]*)?)"
 )
+# and files in an output folder it names by a relative path
+OUTPUT_RE = re.compile(
+    r"(?<![\w./-])(?:\./)?((?:outputs?|deliverables?|results?|submission)"
+    r"/[\w./-]*\w\.\w{1,5})(?![\w/])"
+)
 
 
 def retry_after(error: BaseException) -> float:
@@ -695,6 +749,11 @@ def named_paths(instruction: str) -> list[str]:
   return out[:40]
 
 
+def named_outputs(instruction: str) -> list[str]:
+  """Returns the relative paths of output files that a task statement names."""
+  return list(dict.fromkeys(OUTPUT_RE.findall(instruction)))[:20]
+
+
 async def convert(fn: Any, *args: Any) -> Any:
   """Runs an engtools function in a thread; any failure becomes a ValueError.
 
@@ -707,6 +766,36 @@ async def convert(fn: Any, *args: Any) -> Any:
     return await asyncio.to_thread(fn, *args)
   except Exception as exc:  # pylint: disable=broad-exception-caught
     raise ValueError(f"{type(exc).__name__}: {exc}"[:500]) from exc
+
+
+async def run_python(
+    limit: float, *args: str
+) -> tuple[int | None, bytes, bytes]:
+  """Runs a Python file of the harness in a process of its own.
+
+  Args:
+    limit: Seconds after which it is stopped.
+    *args: The file and its arguments.
+
+  Returns:
+    (exit code, or None if it was stopped or did not start; stdout; stderr).
+  """
+  try:
+    proc = await asyncio.create_subprocess_exec(
+        sys.executable, *args,
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+    )
+  except OSError as exc:
+    return None, b"", str(exc).encode()
+  try:
+    out, err = await asyncio.wait_for(proc.communicate(), limit)
+    return proc.returncode, out, err
+  except asyncio.TimeoutError:
+    return None, b"", b""
+  finally:
+    if proc.returncode is None:
+      proc.kill()
+      await proc.wait()
 
 
 def image_parts(content: Any) -> int:
@@ -1284,6 +1373,9 @@ class Agent:
     self.mcp: dict[str, tuple[MCPServer, dict[str, Any]]] = {}
     self.messages: list[dict[str, Any]] = []
     self.prompt_tokens = 0
+    # the endpoint's count of the last prompt over our estimate of it
+    self.scale = 1.0
+    self.no_notes_below = 0  # prompt size below which notes are not retried
     # Each call asks for output_limit(): output_ceiling (MAX_OUTPUT_TOKENS,
     # lowered by shrink_output when the endpoint refuses that many), or less
     # when the context window has less room beside the prompt.
@@ -1308,7 +1400,11 @@ class Agent:
     self.pending_images: list[str] = []
     self.epoch: int | None = None  # the task container's clock at the start
     self.named = named_paths(session.instruction)
+    self.outputs = named_outputs(session.instruction)
     self.turns = 0
+    self.total_sec: float | None = None  # the task's time after the probe
+    self.time_checks = list(DELIVERABLE_CHECK_TIMES)
+    self.last_call = False  # whether the agent has been told to finish
     # whether session.final_message holds a finished answer
     self.answered = False
     self.verified = 0
@@ -1354,7 +1450,7 @@ class Agent:
     sweep = await self.sweep() if SWEEP else ""
     if self.epoch is None:
       await self.mark_start()
-    left = self.session.time_left()
+    left = self.total_sec = self.session.time_left()
     # time kept for the final summary: FINISH_MARGIN_SEC, or a quarter of a
     # short task's time
     self.finish_margin = (
@@ -1479,13 +1575,14 @@ class Agent:
       left = self.session.time_left()
       if left is not None:
         self.messages[-1]["content"] += f"\n[{int(left // 60)} minutes left]"
-      if self.turns in DELIVERABLE_CHECK_TURNS and not await self.wrote_any():
-        self.messages[-1]["content"] += DELIVERABLE_NUDGE
       self.attach_images()
       if self.wrap_turns is None and self.over_budget():
         self.wrap_turns = 0
         self.messages.append({"role": "user", "content": BUDGET_PROMPT})
-      if self.prompt_tokens > self.compact_at():
+      elif reminder := await self.pace():
+        self.messages.append({"role": "user", "content": reminder})
+      self.prompt_tokens = self.prompt_size()
+      if self.prompt_tokens > self.compact_at() and not self.last_call:
         await self.compact()
 
   # --- ple-harness: workspace probe, verification and budgets -----------------
@@ -1574,10 +1671,57 @@ done | sort -u | head -n 300
     files = [line for line in changed.split("\n") if line.startswith("/")]
     return named.strip() or "(the task names no absolute paths)", files
 
-  async def wrote_any(self) -> bool:
-    """Whether any file in the project folders changed since the start."""
-    _, files = await self.inspect_outputs()
-    return bool(files) or not self.epoch
+  async def pace(self) -> str:
+    """Checks the agent's progress against the clock.
+
+    Returns:
+      A reminder to write a first version of the deliverables, or to finish,
+      or "" when none is due.
+    """
+    left, gone = self.session.time_left(), 0.0
+    if left is not None and self.total_sec:
+      gone = 1 - left / self.total_sec
+    if gone >= LAST_CALL and not self.last_call:
+      self.last_call = True
+      await self.session.log(f"pace: told to finish, {left:.0f} s left")
+      return LAST_CALL_PROMPT.format(minutes=max(1, int(left // 60)))
+    due = self.turns in DELIVERABLE_CHECK_TURNS
+    while self.time_checks and gone >= self.time_checks[0]:
+      self.time_checks.pop(0)
+      due = True
+    missing = await self.missing_work() if due and not self.last_call else ""
+    if not missing:
+      return ""
+    await self.session.log(
+        f"pace: turn {self.turns},"
+        f" {time.monotonic() - self.started:.0f} s: {missing[:300]}"
+    )
+    return DELIVERABLE_NUDGE.format(
+        gone=f"{gone:.0%} of the time is gone. " if gone else "",
+        missing=missing,
+    )
+
+  async def missing_work(self) -> str:
+    """Says that no deliverable exists yet, or "" as soon as one does."""
+    named, files = await self.inspect_outputs()
+    lines = named.splitlines()
+    if not self.epoch or any(" changed /" in line for line in lines):
+      return ""
+    missing = [n[8:] for n in lines if n.startswith("MISSING ")]
+    if self.outputs:
+      if any(f.endswith("/" + o) for o in self.outputs for f in files):
+        return ""
+      missing += [
+          o for o in self.outputs if not any(m.endswith(o) for m in missing)
+      ]
+    if missing:
+      # files elsewhere may be scratch: only these are known to be wanted
+      return (
+          "The task names files that do not exist yet: "
+          + ", ".join(missing[:8])
+          + "."
+      )
+    return "" if files else "No file in the project folders has changed yet."
 
   async def verify_prompt(self, summary: str) -> str:
     """Builds the next verification round's prompt.
@@ -1638,11 +1782,19 @@ done | sort -u | head -n 300
       The reviewer's findings, or "" if the call failed.
     """
     budget, parts = REVIEW_CHARS, []
-    for path in files[:12]:
+    shown: set[int] = set()  # CRC-32 of what the reviewer has seen
+    # an archive last, for the files in it that are not on disk as well
+    for path in sorted(files, key=lambda f: engtools.ext(f) == ".zip")[:12]:
       if budget <= 0 or path.startswith("/tmp/"):
         continue
       try:
-        text = await self.document_text(path, {})
+        data = await self.fetch(path, cache=False)
+        text = await (
+            convert(engtools.zip_text, data, None, 400, shown)
+            if engtools.ext(path) == ".zip"
+            else self.to_text(path, data, {})
+        )
+        shown.add(checks.crc(data))
       except (taskbridge.TaskError, ValueError, RuntimeError) as exc:
         text = f"(unreadable: {exc})"
       text = text[: min(15_000, budget)]
@@ -1809,26 +1961,11 @@ done | sort -u | head -n 300
     with tempfile.NamedTemporaryFile(suffix=".ifc") as f:
       f.write(data)
       f.flush()
-      try:
-        proc = await asyncio.create_subprocess_exec(
-            sys.executable, checks.__file__, "--ifc", f.name,
-            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
-        )
-      except OSError as exc:
-        await self.session.log(f"IFC check did not start: {exc}")
-        return []
-      try:
-        out, _ = await asyncio.wait_for(proc.communicate(), 120)
-      except asyncio.TimeoutError:
-        await self.session.log("IFC check stopped after 120 s")
-        return []
-      finally:
-        if proc.returncode is None:
-          proc.kill()
-          await proc.wait()
+      code, out, _ = await run_python(120, checks.__file__, "--ifc", f.name)
     m = re.search(rb"^IFC_REPORT (.*)$", out, re.M)
     if not m:
-      await self.session.log(f"IFC check failed (exit {proc.returncode})")
+      why = "stopped after 120 s" if code is None else f"failed (exit {code})"
+      await self.session.log(f"IFC check {why}")
       return []
     report = json.loads(m.group(1))
     if report.get("error"):
@@ -1898,7 +2035,9 @@ done | sort -u | head -n 300
         return
       try:
         data = await self.fetch(path, cache=False)
-        bad, _ = await convert(checks.check_file, path, data)
+        # an archive with one bad file may still hold better work than its
+        # older copy
+        bad, _ = await convert(checks.check_file, path, data, False)
       except (taskbridge.TaskError, RuntimeError):
         # the agent may have removed a scratch file on purpose
         bad = ["is missing"] if path in self.named else []
@@ -1961,8 +2100,10 @@ done | sort -u | head -n 300
         continue
       try:
         data = await self.fetch(path, cache=False)
-        text = await convert(
-            engtools.to_text, path, data, "all", None, 5000, False
+        text = await (
+            self.cad_tables("--dxf-words", data, 5000)
+            if engtools.ext(path) == ".dxf"
+            else self.to_text(path, data, {"pages": "all", "max_rows": 5000})
         )
       except (taskbridge.TaskError, ValueError, RuntimeError):
         self.not_indexed.append(path)
@@ -2032,21 +2173,58 @@ done | sort -u | head -n 300
     self._doc_cache = {key: data}  # keep the last file for repeated views
     return data
 
-  async def document_text(self, path: str, args: dict[str, Any]) -> str:
-    """Converts one container file to text with engtools."""
-    data = await self.fetch(path, cache=False)
+  async def to_text(self, path: str, data: bytes, args: dict[str, Any]) -> str:
+    """Converts a file's bytes to text with engtools or cadtools."""
+    rows = taskbridge.positive_int(args.get("max_rows"), 400, 5000)
+    sheet = str(args.get("sheet") or "") or None
+    kind = engtools.ext(path)
+    if kind in (".ifc", ".dxf"):
+      return await self.cad_tables(f"--{kind[1:]}", data, rows, sheet)
     return await convert(
         engtools.to_text,
         path,
         data,
         args.get("pages"),
-        args.get("sheet"),
-        taskbridge.positive_int(args.get("max_rows"), 400, 5000),
+        sheet,
+        rows,
         bool(args.get("formulas")),
     )
 
+  async def cad_tables(
+      self, kind: str, data: bytes, rows: int, only: str | None = None
+  ) -> str:
+    """Lists a CAD file's contents, from a process that can be stopped.
+
+    Args:
+      kind: `--ifc`, `--dxf`, or `--dxf-words` for a drawing's texts only.
+      data: The file's bytes.
+      rows: Most rows of a table.
+      only: One element type or layer; default all.
+
+    Returns:
+      The tables.
+    """
+    with tempfile.NamedTemporaryFile(suffix=".cad") as f:
+      f.write(data)
+      f.flush()
+      code, out, err = await run_python(
+          120, cadtools.__file__, kind, f.name, str(rows),
+          *([only] if only else []),
+      )
+    if code is None:
+      raise ValueError(
+          "the file is too large to list here; read it in the container (e.g."
+          " with ifcopenshell or ezdxf)"
+      )
+    if code or not out.strip():
+      raise ValueError(
+          "could not list the file:"
+          f" {err.decode('utf-8', 'replace').strip()[-300:] or code}"
+      )
+    return out.decode("utf-8", "replace")
+
   async def read_document(self, path: str, **args: Any) -> str:
-    text = await self.document_text(path, args)
+    text = await self.to_text(path, await self.fetch(path, cache=False), args)
     offset = max(0, int(args.get("offset") or 0))
     window = text[offset : offset + TOOL_RESULT_CHARS]
     if offset + TOOL_RESULT_CHARS < len(text):
@@ -2095,7 +2273,10 @@ done | sort -u | head -n 300
       return
     with_images = [n for n, m in enumerate(self.messages) if image_parts(
         m.get("content"))]
-    for n in with_images[: max(0, len(with_images) - (IMAGE_KEEP - 1))]:
+    held = sum(image_parts(self.messages[n]["content"]) for n in with_images)
+    if held + len(self.pending_images) <= IMAGE_MAX:
+      with_images = []
+    for n in with_images[:-1]:
       self.messages[n]["content"] = [
           p
           for p in self.messages[n]["content"]
@@ -2479,7 +2660,7 @@ done | sort -u | head -n 300
     if window:
       self.context_window = int(next(g for g in window.groups() if g))
     if prompt:
-      self.prompt_tokens = int(next(g for g in prompt.groups() if g))
+      self.measured(int(next(g for g in prompt.groups() if g)))
     return bool(prompt and self.context_window)
 
   def room(self) -> int | None:
@@ -2531,9 +2712,9 @@ done | sort -u | head -n 300
     plus encrypted reasoning whose length does not track its token count.
 
     Returns:
-      Estimated number of tokens in `self.messages`.
+      Estimated number of tokens in `self.tools` and `self.messages`.
     """
-    total = 0
+    total = len(json.dumps(self.tools)) // 4
     for m in self.messages:
       kept = {k: v for k, v in m.items() if k != "output_items"}
       images = image_parts(kept.get("content"))
@@ -2543,6 +2724,14 @@ done | sort -u | head -n 300
         ]
       total += len(json.dumps(kept)) // 4 + images * IMAGE_TOKENS
     return total
+
+  def prompt_size(self) -> int:
+    """Estimates the prompt's tokens as the endpoint would count them.
+
+    Dense tables and drawings take far fewer than four characters per token, so
+    the estimate is scaled by how the last prompt's count compared with it.
+    """
+    return int(self.estimate_prompt_tokens() * self.scale)
 
   async def stream(
       self,
@@ -2724,10 +2913,16 @@ done | sort -u | head -n 300
       reply: Completed `Reply` from `stream()`.
     """
     if reply.usage is None:
-      self.prompt_tokens = self.estimate_prompt_tokens()
+      self.prompt_tokens = self.prompt_size()
       return
-    self.prompt_tokens = reply.usage.prompt_tokens or 0
+    self.measured(reply.usage.prompt_tokens or 0)
     await self.report(reply)
+
+  def measured(self, tokens: int) -> None:
+    """Takes over the endpoint's own count of the prompt just sent."""
+    self.prompt_tokens = tokens
+    if tokens:
+      self.scale = min(4, max(0.5, tokens / self.estimate_prompt_tokens()))
 
   async def report(self, reply: Reply) -> None:
     """Reports token usage from `reply` to the evaluator session if present.
@@ -2954,62 +3149,113 @@ done | sort -u | head -n 300
     return [m for m in self.messages[last:] if m["role"] == "tool"]
 
   async def compact(self, force: bool = False) -> bool:
-    """Compacts conversation history without modifying unread tool results.
+    """Trims the conversation to well below the threshold, in one go.
 
-    First truncates older read tool outputs (keeping `KEEP_RECENT_RESULTS`
-    unless `force` is `True`). If that is insufficient, summarizes older turns
-    via a model call. Claude's thinking blocks stay on the kept turns: a block's
-    signature does not depend on the turns before it, and Claude refuses a tool
-    loop whose newest turn lost its block.
+    Cuts the oldest tool results the model has read until the prompt is at
+    `COMPACT_TO` of the threshold. If that would leave more than `NOTES_ABOVE`
+    of it, asks the model for notes and replaces the older turns by them.
+    Tool results it has not read yet stay whole.
 
     Args:
-      force: Whether compaction was triggered by a context-full error.
+      force: Whether a context-full error triggered it. The conversation does
+        not fit then, so the results are cut before any notes are asked for,
+        and all of them if the endpoint did not say how large its window is.
 
     Returns:
-      `True` if any tool results were truncated or turns were summarized.
+      `True` if any tool results were cut or turns were replaced by notes.
     """
+    limit, before = self.compact_at(), self.prompt_size()
     unread = {id(m) for m in self.unread()}
-    results = [
-        (n, m) for n, m in enumerate(self.messages) if m["role"] == "tool"
+    read = [
+        m
+        for m in self.messages
+        if m["role"] == "tool" and id(m) not in unread
     ]
-    # with `force`, the endpoint's own count of the prompt wins when it is
-    # larger: the estimate can run low
-    cuts, size = [], max(
-        self.estimate_prompt_tokens(), self.prompt_tokens if force else 0
+    blind = force and not self.context_window
+    goal = 0 if blind else int(limit * COMPACT_TO)
+    cuts, size = self.plan_cuts(
+        read if force else read[:-KEEP_RECENT_RESULTS], before, goal
     )
-    for n, m in results if force else results[:-KEEP_RECENT_RESULTS]:
-      if force and self.context_window and size <= self.compact_at():
-        break
-      if len(m["content"]) > 600 and id(m) not in unread:
-        size -= (len(m["content"]) - 400) // 4
-        m["content"] = (
-            m["content"][:400]
-            + "\n[... removed to save context; run the tool again if needed"
-            " ...]"
-        )
-        cuts.append(n)
+    if not force and size > limit * NOTES_ABOVE:
+      if before >= self.no_notes_below:
+        if await self.take_notes(self.messages[: self.last_turn()]):
+          return True
+        # do not ask again before the conversation has grown some more
+        self.no_notes_below = before + limit // 10
+      cuts, size = self.plan_cuts(read, before, goal)
+    for m in cuts:
+      m["content"] = m["content"][:CUT_TO] + CUT_NOTE
     if cuts:
-      await self.session.log(f"context: cut {len(cuts)} old tool results")
-      self.prompt_tokens = self.estimate_prompt_tokens()
-      if (
-          not force
-          or not self.context_window
-          or self.prompt_tokens <= self.compact_at()
-      ):
-        return True
-    cut = len(self.messages) - 6
-    # the kept turns must not start with tool results whose call was replaced by
-    # the notes
-    while cut > 3 and self.messages[cut]["role"] == "tool":
-      cut -= 1
-    if cut < 10:  # too few turns to be worth a notes call
+      self.prompt_tokens = self.prompt_size()
+      await self.session.log(
+          f"context: cut {len(cuts)} old tool results, about {before} ->"
+          f" {self.prompt_tokens} tokens"
+      )
+    if not force or (cuts and (blind or self.prompt_tokens <= limit)):
       return bool(cuts)
+    # the whole conversation may not fit, but the turns to replace do
     older = [
         {**m, "content": [p for p in m["content"] if p.get("type") == "text"]}
         if image_parts(m.get("content"))
         else m
-        for m in self.messages[:cut]
+        for m in self.messages[: self.tail_start()]
     ]
+    return await self.take_notes(older) or bool(cuts)
+
+  def plan_cuts(
+      self, results: list[dict[str, Any]], size: int, goal: int
+  ) -> tuple[list[dict[str, Any]], int]:
+    """Picks the oldest of `results` to cut until the prompt is at `goal`.
+
+    Args:
+      results: Tool result messages, oldest first.
+      size: The prompt's size in tokens.
+      goal: The size to reach.
+
+    Returns:
+      (the messages to cut, the prompt's size once they are).
+    """
+    cuts = []
+    for m in results:
+      if size <= goal:
+        break
+      if len(m["content"]) > CUT_ABOVE:
+        size -= int((len(m["content"]) - CUT_TO) / 4 * self.scale)
+        cuts.append(m)
+    return cuts, size
+
+  def last_turn(self) -> int:
+    """Returns the index of the model's last turn."""
+    return max(
+        (n for n, m in enumerate(self.messages) if m["role"] == "assistant"),
+        default=0,
+    )
+
+  def tail_start(self) -> int:
+    """Returns the index from which turns stay when notes replace the rest."""
+    # they must not start with tool results whose call is gone
+    cut = min(len(self.messages) - 6, self.last_turn())
+    while cut > 3 and self.messages[cut]["role"] == "tool":
+      cut -= 1
+    return cut
+
+  async def take_notes(self, older: list[dict[str, Any]]) -> bool:
+    """Replaces the older turns by notes that the model writes about them.
+
+    Claude's thinking blocks stay on the kept turns: a block's signature does
+    not depend on the turns before it, and Claude refuses a tool loop whose
+    newest turn lost its block.
+
+    Args:
+      older: What the model sees when it writes them. The last call's prompt,
+        unchanged, costs least: the endpoint still has it cached.
+
+    Returns:
+      Whether the turns were replaced.
+    """
+    cut, before = self.tail_start(), self.prompt_size()
+    if cut < 10:  # too few turns to be worth a notes call
+      return False
     try:
       notes = await self.stream(
           older + [{"role": "user", "content": SUMMARY_PROMPT}],
@@ -3020,19 +3266,13 @@ done | sort -u | head -n 300
       await self.session.log(
           f"context: notes failed ({str(exc)[:200] or 'out of time'})"
       )
-      return bool(cuts)
+      return False
     await self.report(notes)
-    if notes.finish is None:
-      await self.session.log(
-          "context: the notes were cut short, so the turns are kept"
-      )
-      return bool(cuts)
     text = visible(notes.text)
-    if not text:
-      await self.session.log(
-          "context: the notes came back empty, so the turns are kept"
-      )
-      return bool(cuts)
+    if notes.finish is None or not text:
+      why = "were cut short" if notes.finish is None else "came back empty"
+      await self.session.log(f"context: the notes {why}, so the turns are kept")
+      return False
     if notes.finish == "length":
       text += "\n[the notes were cut off at the output limit]"
     self.messages = (
@@ -3052,8 +3292,25 @@ done | sort -u | head -n 300
         }]
         + self.messages[cut:]
     )
-    await self.session.log(f"context: replaced {cut - 2} messages with notes")
-    self.prompt_tokens = self.estimate_prompt_tokens()
+    # the notes cover the kept turns too, so their long results can go as well
+    unread = {id(m) for m in self.unread()}
+    cuts, _ = self.plan_cuts(
+        [
+            m
+            for m in self.messages[3:]
+            if m["role"] == "tool" and id(m) not in unread
+        ],
+        self.prompt_size(),
+        int(self.compact_at() * COMPACT_TO),
+    )
+    for m in cuts:
+      m["content"] = m["content"][:CUT_TO] + CUT_NOTE
+    self.prompt_tokens = self.prompt_size()
+    await self.session.log(
+        f"context: replaced {cut - 2} messages with notes"
+        + (f" and cut {len(cuts)} tool results" if cuts else "")
+        + f", about {before} -> {self.prompt_tokens} tokens"
+    )
     return True
 
   def cut_unread(self) -> bool:
@@ -3071,17 +3328,18 @@ done | sort -u | head -n 300
       return False
     share = None
     if self.context_window:
-      rest = (
-          self.estimate_prompt_tokens()
-          - sum(len(m["content"]) for m in unread) // 4
+      rest = self.prompt_size() - int(
+          sum(len(m["content"]) for m in unread) / 4 * self.scale
       )
-      share = (self.compact_at() - rest) * 4 // len(unread)
+      share = int(
+          (self.compact_at() - rest) * 4 / self.scale / len(unread)
+      )
     for m in unread:
       size = len(m["content"])
       # a share within 100 characters of the size would barely shrink it
       keep = size // 2 if share is None or share >= size - 100 else share
       m["content"] = clip(m["content"], max(UNREAD_KEEP, keep))
-    self.prompt_tokens = self.estimate_prompt_tokens()
+    self.prompt_tokens = self.prompt_size()
     return True
 
 

@@ -15,7 +15,8 @@ model=$1 dir=$2 quant=${3:-}
 [[ $quant =~ ^[A-Za-z0-9_-]*$ ]] || { echo "bad quant: $quant" >&2; exit 1; }
 
 LLAMA_TAG=b13689
-CONTEXT=${CONTEXT:-65536}
+# 96K tokens with an 8-bit cache take less memory than 64K at 16 bits
+CONTEXT=${CONTEXT:-98304}
 
 # Both models are Apache-2.0 mixtures of experts, which use about 3-4B of their
 # weights per token. rev pins the files, so later runs use the same weights.
@@ -37,14 +38,18 @@ case $model in
     esac ;;
   gemma-4-26b-a4b)
     # The open weights of gemma-4-26b, one of the competition's models.
-    # UD-IQ3_XXS needs about 12 GB of memory. The 8-bit cache and the limit on
-    # checkpoints (0.1 GB or more each) leave room for the task's containers.
+    # UD-IQ3_XXS needs about 12 GB of memory; the limit on checkpoints (0.1 GB
+    # each) leaves room for the task's containers. Guessing ahead from text it
+    # has seen (ngram-mod) lets it rewrite a file a third faster. Without
+    # preserve_thinking its template drops earlier thinking after a reminder,
+    # and the server has to read the whole conversation again.
     repo=unsloth/gemma-4-26B-A4B-it-GGUF
     rev=c099eb48e663fd284577b04978a94ffccb261841
     quant=${quant:-UD-IQ3_XXS}
     files=("gemma-4-26B-A4B-it-$quant.gguf")
-    options=(--reasoning on --cache-type-k q8_0 --cache-type-v q8_0
-             --ctx-checkpoints 4 --temp 1.0 --top-p 0.95 --top-k 64)
+    options=(--reasoning on --ctx-checkpoints 8 --spec-type ngram-mod
+             --chat-template-kwargs '{"preserve_thinking": true}'
+             --temp 1.0 --top-p 0.95 --top-k 64)
     threads=(--threads 3 --threads-batch 4) ;;
   *) echo "unknown model: $model" >&2; exit 1 ;;
 esac
@@ -79,13 +84,15 @@ done
 ls -l "$dir"/*.gguf
 
 # One slot: the agent, its auditor and the judge call one after another. Saved
-# prompts (--cache-ram, in MiB) let the agent resume after an audit. Repacking
+# prompts (--cache-ram, in MiB) let the agent resume after an audit; one larger
+# than the limit is not saved, and 70K tokens take about 1.8 GB. Repacking
 # would keep a second copy of many weights (4 GB for Gemma) to write about 5%
 # faster, and on a full machine that costs more speed than it brings.
 LLAMA_API_KEY=$MODEL_API_KEY nohup llama-server \
   --model "$dir/${files[0]##*/}" --alias "$model" \
   --host 0.0.0.0 --port 8080 --ctx-size "$CONTEXT" --parallel 1 \
-  --cache-ram "${CACHE_RAM:-768}" --load-mode mmap --no-repack \
+  --cache-type-k q8_0 --cache-type-v q8_0 \
+  --cache-ram "${CACHE_RAM:-2560}" --load-mode mmap --no-repack \
   "${options[@]}" \
   > "$dir/server.log" 2>&1 &
 pid=$!

@@ -48,6 +48,13 @@ env:
   PLE_REPO: https://github.com/google-research/ple
   PLE_COMMIT: 40357c967e22240509792623c54ffd4a61e044d3
   SPEC: ${{ inputs.tasks }}
+  # Dev limits; the env input overrides them. 5.3 hours for the harness leave
+  # time for image builds and grading within GitHub's 6-hour job limit (give
+  # tasks with a judge less). The context fits the served model, and trims go
+  # deeper than in Stage 2 because this model reads only about 20 tokens/s.
+  DEV_ENV: >-
+    TIME_LIMIT_SEC=19000 COMPACT_AT_TOKENS=70000 COMPACT_TO=0.4
+    MAX_OUTPUT_TOKENS=12000 AUDIT_TURNS=6 VERIFY_MIN_SEC=2400
 
 jobs:
   plan:
@@ -114,6 +121,13 @@ jobs:
             sudo mv $cfg.new $cfg
             sudo systemctl start docker
           fi
+          # with more swap, memory that is rarely touched, such as a paused
+          # conversation, goes to disk instead of the model's weights
+          sudo fallocate -l 8G /swap.more
+          sudo chmod 600 /swap.more
+          sudo mkswap /swap.more > /dev/null
+          sudo swapon /swap.more
+          sudo sysctl -q vm.swappiness=100
           df -h / /mnt
           nproc && free -g
 
@@ -161,18 +175,15 @@ jobs:
           MODEL: ${{ inputs.model }}
           QUANT: ${{ inputs.quant }}
           OVERRIDES: ${{ inputs.env }}
-        # 4 hours for the harness leaves time for image builds and grading
-        # within GitHub's 6-hour job limit; the context fits the served model
         run: |
           python3 entry/ci/dev_config.py entry/submission.yaml \
-            --model "$MODEL" --env "TIME_LIMIT_SEC=14400 \
-            COMPACT_AT_TOKENS=44000 MAX_OUTPUT_TOKENS=12000 AUDIT_TURNS=6 $OVERRIDES"
+            --model "$MODEL" --env "$DEV_ENV $OVERRIDES"
           grep -E '^(model_|  [A-Z_]+:)' entry/submission.yaml
           # kept with the results, which name the model but no switches. The
           # CPU matters: GitHub's machines differ almost twofold in speed
           jq -n --arg label "$LABEL" --arg tasks "$SPEC" --arg model "$MODEL" \
-            --arg quant "$QUANT" --arg env "$OVERRIDES" \
-            --arg commit "$GITHUB_SHA" \
+            --arg quant "$QUANT" --arg limits "$DEV_ENV" \
+            --arg env "$OVERRIDES" --arg commit "$GITHUB_SHA" \
             --arg cpu "$(lscpu | sed -n 's/^Model name: *//p')" \
             '$ARGS.named' > settings.json
 
@@ -192,6 +203,9 @@ jobs:
           fi
           cd ple
           set +e
+          (while sleep 60; do
+            echo "$(date -u +%T) $(free -m | awk 'NR > 1 {printf "%s used %s free %s available %s  ", $1, $3, $4, $7}')"
+          done) > ../memory.log 2>&1 &
           uv run python eval/run.py ../entry --env-file ../local.env \
             --model-base-url http://localhost:8080/v1 "${args[@]}" > ../run.log 2>&1
           echo "eval/run.py exited with $?"
@@ -219,7 +233,9 @@ jobs:
           rm -f local.env
           sudo chown -R "$(id -u):$(id -g)" run 2> /dev/null || true
           mkdir -p run
-          cp settings.json run/ || echo "no settings.json: the run stopped early"
+          for file in settings.json memory.log "$HOME/model/server.log"; do
+            cp "$file" run/ || echo "no $file: the run stopped early"
+          done
           entry/ci/pack.sh run run.log "$TASK.tgz.enc"
 
       - uses: actions/upload-artifact@v4

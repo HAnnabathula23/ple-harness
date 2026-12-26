@@ -41,6 +41,7 @@ import zipfile
 import zlib
 from typing import Any
 
+import cadtools
 import engtools
 
 OFFICE_EXT = {".docx", ".xlsx", ".xlsm", ".pptx"}
@@ -188,12 +189,35 @@ def _open_office(kind: str, data: bytes) -> list[str]:
   return out
 
 
-def check_file(name: str, data: bytes) -> tuple[list[str], list[str]]:
+# files of an archive that are checked too, and their size together
+ZIP_FILES = 40
+ZIP_BYTES = 60_000_000
+
+
+def _check_members(archive: zipfile.ZipFile) -> tuple[list[str], list[str]]:
+  """Checks the files inside an archive like files on disk."""
+  broken: list[str] = []
+  notes: list[str] = []
+  room = ZIP_BYTES
+  for info in [i for i in archive.infolist() if not i.is_dir()][:ZIP_FILES]:
+    room -= info.file_size
+    if room < 0:
+      break
+    bad, more = check_file(info.filename, archive.read(info), members=False)
+    broken += [f"its {info.filename} {text}" for text in bad]
+    notes += [f"in its {info.filename}: {text}" for text in more]
+  return broken, notes
+
+
+def check_file(
+    name: str, data: bytes, members: bool = True
+) -> tuple[list[str], list[str]]:
   """Checks one produced file.
 
   Args:
     name: The file's path; its extension says what it should be.
     data: The file's bytes.
+    members: Whether to check the files inside a zip archive as well.
 
   Returns:
     (broken, warnings): reasons it cannot be used as a file of its type, and
@@ -223,6 +247,10 @@ def check_file(name: str, data: bytes) -> tuple[list[str], list[str]]:
           broken.append(f"its entry {bad} is corrupt")
         if not any(not i.is_dir() for i in z.infolist()):
           broken.append("holds no files")
+        if members and not broken:
+          broken, notes = _check_members(z)
+    elif kind == ".dxf":
+      broken, notes = cadtools.dxf_problems(data)
     elif kind in OFFICE_EXT:
       notes += _open_office(kind, data)
     elif kind == ".pdf":
