@@ -70,6 +70,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import difflib
+import io
 import json
 import mimetypes
 import os
@@ -82,6 +83,7 @@ import tempfile
 import time
 import types
 from typing import Any
+import zipfile
 
 import apps
 import cadtools
@@ -1899,10 +1901,11 @@ class Agent:
     try:
       return await self.loop()
     finally:
-      try:
-        await self.restore()
-      except Exception as exc:  # pylint: disable=broad-exception-caught
-        await self.session.log(f"restore failed: {exc}")
+      for step in (self.restore, self.pack):
+        try:
+          await step()
+        except Exception as exc:  # pylint: disable=broad-exception-caught
+          await self.session.log(f"{step.__name__} failed: {exc}")
       await self.session.log(
           f"usage totals: {self.totals['calls']} calls, input"
           f" {self.totals['input']} (cached {self.totals['cached']}), output"
@@ -2965,6 +2968,45 @@ changed "$(pwd)" /app /filesystem /workdir /workspace /data /output
           await self.session.log(f"could not restore {path}: {exc}")
           return
         await self.session.log(f"restored {path}, which {bad[0][:200]}")
+
+  async def pack(self) -> None:
+    """Makes an archive that the task asks for if the agent did not get to it.
+
+    It holds what was written beside its place. Without it a grader would find
+    nothing at all.
+    """
+    left = self.session.time_left()
+    if not self.epoch or (left is not None and left < 15):
+      return
+    named, files = await self.inspect_outputs()
+    missing = [n[8:] for n in named.splitlines() if n.startswith("MISSING ")]
+    missing += [
+        self.path(o)
+        for o in self.outputs
+        if not any(p.endswith("/" + o) for p in missing + files)
+    ]
+    for path in missing:
+      folder = posixpath.dirname(path)
+      inside = [
+          f
+          for f in files
+          if f.startswith(folder + "/") and engtools.ext(f) != ".zip"
+      ]
+      if engtools.ext(path) != ".zip" or not inside or folder == "/":
+        continue
+      # a folder that holds all of them is where the agent collected them
+      root = posixpath.commonpath([posixpath.dirname(f) for f in inside])
+      packed = io.BytesIO()
+      with zipfile.ZipFile(packed, "w", zipfile.ZIP_DEFLATED) as archive:
+        for f in inside:
+          try:
+            data = await self.fetch(f, cache=False)
+          except (taskbridge.TaskError, ValueError, RuntimeError):
+            continue
+          if packed.tell() + len(data) <= MAX_FETCH_BYTES:
+            archive.writestr(posixpath.relpath(f, root), data)
+      await self.session.write_file(path, packed.getvalue())
+      await self.session.log(f"packed {len(inside)} file(s) as {path}")
 
   def coverage(self, changed: list[str]) -> str:
     """Lists project files and task applications the agent never used."""

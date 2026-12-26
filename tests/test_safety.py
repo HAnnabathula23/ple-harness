@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import zipfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
@@ -62,6 +63,11 @@ class Session:
   async def read_file(self, path):
     with open(path, "rb") as f:
       return f.read()
+
+  async def write_file(self, path, data):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "wb") as f:
+      return f.write(data)
 
 
 async def closing(test):
@@ -234,6 +240,30 @@ async def test_good_copies(d):
   await session.exec(f"rm -rf {d}/output")
   await agent.restore()
   assert read(path) == '{"v": 1}'
+
+
+@in_folder
+async def test_missing_archive_is_packed(d):
+  """Files that were never zipped are not lost, and a zip is never replaced."""
+  task = "Write output/submission.zip with loads.csv and calc/check.md in it."
+  write = ("mkdir -p output/pack/calc; echo 1 > output/pack/loads.csv;"
+           " echo ok > output/pack/calc/check.md")
+  agent = harness.Agent(Session(d, task))
+  scripted(agent, [reply("", ("bash", {"command": write}))] + [reply("Done.")] * 4)
+  assert await agent.run() == "Done."
+  with zipfile.ZipFile(f"{d}/output/submission.zip") as made:
+    assert sorted(made.namelist()) == ["calc/check.md", "loads.csv"], made.namelist()
+  assert any(line.startswith("packed 2 file(s)") for line in agent.session.logs)
+  with open(f"{d}/output/submission.zip", "wb") as f:
+    f.write(b"the agent's own")
+  await agent.pack()
+  with open(f"{d}/output/submission.zip", "rb") as f:
+    assert f.read() == b"the agent's own"
+  # nothing was written beside it: no empty archive
+  os.makedirs(f"{d}/two")
+  agent = harness.Agent(Session(f"{d}/two", task))
+  scripted(agent, [reply("", ("bash", {"command": "ls"}))] + [reply("Done.")] * 4)
+  assert await agent.run() == "Done." and not os.path.exists(f"{d}/two/output")
 
 
 @in_folder
