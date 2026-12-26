@@ -78,7 +78,9 @@ The next four (commit `2b4d9d9`, 5.3 hours each, same tasks and model) scored 0 
 | `.github/workflows/reader.yml`, `ci/check_reader.py` | Tries the document reader on the several hundred test files of [Apache POI](https://github.com/apache/poi), and compares its Word text and clause numbers with LibreOffice's |
 | `ci/serve_model.sh` | Serves an open-weight model (Qwen4-35B-A3B or Gemma 4 26B, both Apache-2.0) with llama.cpp on the same machine |
 | `.github/workflows/model-test.yml` | Checks that a GitHub runner can serve that model and that the harness works with it, on a small made-up task |
-| `.github/workflows/dev-eval.yml`, `ci/` | Dev runs on GitHub Actions: one job per task, with the model served on the runner, results encrypted before upload (`ci/collect.sh` fetches them) |
+| `.github/workflows/dev-eval.yml`, `ci/` | Dev runs on GitHub Actions: one job per task, results encrypted before upload (`ci/collect.sh` fetches them) |
+| `ci/hosted.py`, `ci/google_proxy.sh` | Ways to a stronger model for those runs: a relay to the open models that Baseten hosts, which keeps to its limits and to a budget, and the kit's own proxy with a key of Google's Gemini platform. The terms of both rule out training on what they are sent |
+| `tests/test_hosted.py` | Tests that relay against a made-up service: waits, retries, answers that break off, the budget |
 | `tests/selftest/` | A made-up task and a scripted model for `dev-eval`'s self-test (tasks = `selftest`), which checks the workflow, the kit's grading and the encrypted results in minutes. Not part of the dev set. With model = `scripted`, a real task runs without a model, to see whether its own applications start and what `APP_SURVEY` finds in them. With regrade = the id of an earlier run, what that run delivered is graded again, without running the harness |
 | `tests/practice/`, `tests/run_practice.py` | Nine practice tasks written for this repository, with graders, and the script that plays them with real models: anchors and pipes to size from documents that partly replace each other, concrete test results to accept or refuse, a floor plan in DXF, the ventilation of thirty rooms after eleven changes (one in a cell's comment, one in a PDF markup, one in an e-mail's attachment), the cheapest noise wall that keeps every legal limit, a calculation report with sixteen mistakes to find, and a request and a lift permit to answer with the project's own applications (a small MCP server). `tests/test_practice.py` checks that right work gets full marks and wrong work does not |
 | `tests/run_audits.py` | Measures the auditor: hands in the finished work of each practice task with one mistake planted in it, and counts how often the findings name it |
@@ -89,7 +91,7 @@ The next four (commit `2b4d9d9`, 5.3 hours each, same tasks and model) scored 0 
 Run the tests with the packages from `requirements.txt` plus `reportlab`:
 
 ```bash
-for test in test_engtools test_office test_cadtools test_checks test_context test_safety test_second test_apps test_practice mock_eval; do python tests/$test.py; done
+for test in test_engtools test_office test_cadtools test_checks test_context test_safety test_second test_apps test_practice test_hosted mock_eval; do python tests/$test.py; done
 ```
 
 To try a real model on any OpenAI-compatible endpoint, such as a local `llama-server`:
@@ -108,7 +110,7 @@ LIVE_BASE_URL=https://.../v1 LIVE_API_KEY=... python tests/run_practice.py --mod
 
 ## Running on the dev set
 
-Without a machine of your own: the `dev-eval` workflow (Actions tab) tests this harness on GitHub's runners, with an open-weight model served on the runner itself, so no task content goes to an outside model API. Run `model-test` first. `dev-eval` needs the repository secrets `HF_TOKEN` and `RESULTS_PASSPHRASE`, and is described at the top of `.github/workflows/dev-eval.yml`. Fetch the results with `RESULTS_PASSPHRASE=... ci/collect.sh <run id>`.
+Without a machine of your own: the `dev-eval` workflow (Actions tab) tests this harness on GitHub's runners. By default an open-weight model is served on the runner itself, so no task content goes to an outside model API: run `model-test` first. With a key for one of the services above it uses a stronger model. `dev-eval` needs the repository secrets `HF_TOKEN` and `RESULTS_PASSPHRASE`, and is described at the top of `.github/workflows/dev-eval.yml`. Fetch the results with `RESULTS_PASSPHRASE=... ci/collect.sh <run id>`.
 
 From a clone of `google-research/ple`, with Docker running:
 

@@ -10,17 +10,23 @@
 # rule out training on what customers send. The harness then keeps the settings
 # of Stage 2, except for a time limit that fits GitHub's jobs.
 #
+# With one of the open models in ci/hosted.py, Baseten answers, whose terms rule
+# out training too, and which keeps nothing of what it is sent. A relay on the
+# runner keeps to its limits and to a budget. One of these models also judges.
+#
 # The run folders hold competition data, which must not be redistributed, so
 # they are encrypted with RESULTS_PASSPHRASE before upload, and the public log
 # shows only scores. Fetch and decrypt them with ci/collect.sh.
 #
 # Repository secrets: HF_TOKEN (read access to the dataset), RESULTS_PASSPHRASE
-# (20+ random characters, kept by you) and, for Gemini, GOOGLE_EXPRESS_KEY.
+# (20+ random characters, kept by you) and, for Gemini, GOOGLE_EXPRESS_KEY or, for
+# the hosted open models, BASETEN_API_KEY.
 #
 # With tasks = selftest it sends a made-up task and a scripted model
 # (tests/selftest) through the same steps in a few minutes, to test the workflow
 # itself. That needs no HF_TOKEN, and its score says nothing about the harness.
-# With a Gemini model it also tests the proxy, against a stand-in for Google.
+# With a Gemini or a hosted model it also tests the proxy or the relay, against a
+# stand-in for its service.
 #
 # With model = scripted, a real task runs with the scripted model. The tasks that
 # bring their own applications need up to 12 GB and do not fit beside a served
@@ -45,9 +51,9 @@ on:
         description: Harness switches to override, e.g. REVIEWER=0 VERIFY_ROUNDS=0
         default: ""
       model:
-        description: Open-weight model to serve (ci/serve_model.sh), or a Gemini model
+        description: Open-weight model to serve (ci/serve_model.sh), a hosted one (ci/hosted.py) or a Gemini model
         type: choice
-        options: [qwen4-35b-a3b, gemma-4-26b-a4b, gemini-3.1-pro-preview, gemini-3-flash-preview, scripted]
+        options: [qwen4-35b-a3b, gemma-4-26b-a4b, deepseek-v4.1-flash, glm-5.4, glm-5.2, kimi-k3.1-pro, nemotron-3.5-super-vl, gpt-oss-120b, gemini-3.1-pro-preview, gemini-3-flash-preview, scripted]
         default: qwen4-35b-a3b
       quant:
         description: Build of that model (empty = the one that fits this runner)
@@ -157,10 +163,14 @@ jobs:
           df -h / /mnt
           nproc && free -g
 
+      # with the whole history: from a checkout of one commit, the kit's partial
+      # clone fetches the commit before it again and again, until the machine can
+      # start no more processes. That took minutes, and now and then too many
       - uses: actions/checkout@v4
         with:
           path: entry
           persist-credentials: false
+          fetch-depth: 0
 
       - name: Fetch the kit
         run: |
@@ -182,6 +192,7 @@ jobs:
           MODEL: ${{ inputs.model }}
           QUANT: ${{ inputs.quant }}
           GOOGLE_EXPRESS_KEY: ${{ startsWith(inputs.model, 'gemini-') && secrets.GOOGLE_EXPRESS_KEY || '' }}
+          BASETEN_API_KEY: ${{ secrets.BASETEN_API_KEY }}
         run: |
           key=$(openssl rand -hex 24)
           echo "::add-mask::$key"
@@ -195,6 +206,19 @@ jobs:
               export GOOGLE_BASE=http://127.0.0.1:8079/v1/publishers/google
             fi
             MODEL_PROXY_KEY=$key entry/ci/google_proxy.sh ple "$HOME/model" "$MODEL"
+            # the name ends in -judge: the proxy then leaves its effort alone
+            printf '%s\n' JUDGE_PORT=8080 JUDGE_MODEL=gemini-3.1-pro-preview-judge \
+              >> "$GITHUB_ENV"
+          elif python3 entry/ci/hosted.py settings "$MODEL" > /dev/null; then
+            if [ "$SPEC" = selftest ]; then  # the scripted model answers instead
+              MODEL_API_KEY=selftest nohup python3 entry/tests/selftest/model.py 8079 \
+                > "$HOME/model/scripted.log" 2>&1 &
+              curl -fsS --retry 20 --retry-delay 1 --retry-connrefused -o /dev/null \
+                http://127.0.0.1:8079/health
+              export BASETEN_API_KEY=selftest HOSTED_BASE=http://127.0.0.1:8079/v1
+            fi
+            python3 entry/ci/hosted.py start "$HOME/model" "$MODEL"
+            printf '%s\n' JUDGE_PORT=8080 JUDGE_MODEL=glm-5.4-judge >> "$GITHUB_ENV"
           elif [ "$SPEC" = selftest ] || [ "$MODEL" = scripted ]; then
             nohup python3 entry/tests/selftest/model.py 8080 > "$HOME/model/server.log" 2>&1 &
             curl -fsS --retry 20 --retry-delay 1 --retry-connrefused -o /dev/null \
@@ -209,7 +233,7 @@ jobs:
               -d '{"messages": [{"role": "user", "content": "Say OK."}], "max_tokens": 8}' \
               http://127.0.0.1:8081/v1/chat/completions)
             jq -c '[.choices[0].message.content, .usage]' <<< "$answer"
-            echo "JUDGE_PORT=8081" >> "$GITHUB_ENV"
+            printf '%s\n' JUDGE_PORT=8081 "JUDGE_MODEL=$MODEL" >> "$GITHUB_ENV"
           fi
 
       - name: Point the entry at the dev model
@@ -219,10 +243,13 @@ jobs:
           QUANT: ${{ inputs.quant }}
           OVERRIDES: ${{ inputs.env }}
         run: |
-          # keeps the committed settings: these models are as large and fast as
-          # the one of Stage 2. The rest of the 355 minutes is for building the
-          # task's images and for grading
-          if [[ $MODEL = gemini-* ]]; then DEV_ENV=TIME_LIMIT_SEC=17000; fi
+          # these models are fast, so they keep most of the committed settings.
+          # The rest of the 355 minutes is for building the task's images and for
+          # grading
+          if [[ $MODEL = gemini-* ]]; then DEV_ENV=TIME_LIMIT_SEC=17000
+          elif hosted=$(python3 entry/ci/hosted.py settings "$MODEL"); then
+            DEV_ENV=$hosted
+          fi
           python3 entry/ci/dev_config.py entry/submission.yaml \
             --model "$MODEL" --env "$DEV_ENV $OVERRIDES"
           grep -E '^(model_|  [A-Z_]+:)' entry/submission.yaml
@@ -263,13 +290,11 @@ jobs:
             "$MODEL_API_KEY" "$HF_TOKEN" > local.env
             if [ -n "${JUDGE_PORT:-}" ]; then
               printf 'JUDGE_BASE_URL=http://localhost:%s/v1\nJUDGE_API_KEY=%s\nJUDGE_MODEL=%s\n' \
-                "$JUDGE_PORT" "$MODEL_API_KEY" "$MODEL" >> local.env
-            elif [[ $MODEL = gemini-* ]]; then
-              # the judge's name ends in -judge: the proxy then leaves its effort alone
+                "$JUDGE_PORT" "$MODEL_API_KEY" "$JUDGE_MODEL" >> local.env
+            fi
+            if [[ $MODEL = gemini-* ]]; then
               printf '%s\n' MODEL_PROXY_URL=http://localhost:8080 \
-                "MODEL_PROXY_KEY=$MODEL_API_KEY" JUDGE_BASE_URL=http://localhost:8080/v1 \
-                "JUDGE_API_KEY=$MODEL_API_KEY" JUDGE_MODEL=gemini-3.1-pro-preview-judge \
-                >> local.env
+                "MODEL_PROXY_KEY=$MODEL_API_KEY" >> local.env
             fi)
           unset HF_TOKEN
           args=(../entry --tasks "$TASK" --out ../run --attempts 2)
@@ -291,6 +316,7 @@ jobs:
           echo "eval/run.py exited with $?"
           # timings only: the server log holds no task text
           grep -E 'prompt eval time|       eval time' "$HOME/model/server.log" | tail -5
+          grep -o 'so far work.*' "$HOME/model/server.log" | tail -1  # ci/hosted.py
           cat "$HOME/model/judge.log" 2> /dev/null || true
           free -m
 

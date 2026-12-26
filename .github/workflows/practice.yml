@@ -6,7 +6,8 @@
 # access to the dataset, and must not get it.
 #
 # A Gemini model is called by way of the kit's proxy, with a key of Google's
-# Gemini platform (ci/google_proxy.sh).
+# Gemini platform (ci/google_proxy.sh), and one of the models of ci/hosted.py by
+# way of its relay. Their names have no slash, those of the hosted API do.
 #
 # With mode = audit, the finished work of each task is handed in with a mistake
 # planted in it, to see whether the harness's auditor finds it.
@@ -15,7 +16,7 @@
 # encrypted with RESULTS_PASSPHRASE; fetch them with ci/collect.sh.
 #
 # Repository secrets: MODEL_API_KEY (the API's key), RESULTS_PASSPHRASE and, for
-# Gemini, GOOGLE_EXPRESS_KEY.
+# those, GOOGLE_EXPRESS_KEY and BASETEN_API_KEY.
 name: practice
 
 on:
@@ -68,20 +69,13 @@ jobs:
           pipx install uv
           uv venv --python 3.12 ../venv
           uv pip install --python ../venv/bin/python -r requirements.txt
-      - name: Serve a Gemini model
-        if: startsWith(inputs.models, 'gemini-')
+      - name: Reach the model by way of a proxy or relay on this machine
+        if: "!contains(inputs.models, '/')"
         env:
           GOOGLE_EXPRESS_KEY: ${{ secrets.GOOGLE_EXPRESS_KEY }}
+          BASETEN_API_KEY: ${{ secrets.BASETEN_API_KEY }}
           MODEL: ${{ inputs.models }}
-        run: |
-          key=$(openssl rand -hex 24)
-          echo "::add-mask::$key"
-          git init -q ../ple
-          git -C ../ple fetch -q --depth 1 "$PLE_REPO" "$PLE_COMMIT"
-          git -C ../ple checkout -q FETCH_HEAD
-          MODEL_PROXY_KEY=$key ci/google_proxy.sh ../ple ../proxy "$MODEL"
-          echo "PROXY_KEY=$key" >> "$GITHUB_ENV"
-          echo "LIVE_BASE_URL=http://127.0.0.1:8080/v1" >> "$GITHUB_ENV"
+        run: ci/reach_model.sh "$MODEL"
       - name: Probe
         env:
           LIVE_API_KEY: ${{ env.PROXY_KEY || secrets.MODEL_API_KEY }}
@@ -126,20 +120,13 @@ jobs:
           uv pip install --python ../venv/bin/python -r requirements.txt reportlab \
             pandas matplotlib pdfplumber
           ../venv/bin/python tests/test_practice.py 2> /dev/null
-      - name: Serve a Gemini model
-        if: startsWith(matrix.model, 'gemini-')
+      - name: Reach the model by way of a proxy or relay on this machine
+        if: "!contains(matrix.model, '/')"
         env:
           GOOGLE_EXPRESS_KEY: ${{ secrets.GOOGLE_EXPRESS_KEY }}
+          BASETEN_API_KEY: ${{ secrets.BASETEN_API_KEY }}
           MODEL: ${{ matrix.model }}
-        run: |
-          key=$(openssl rand -hex 24)
-          echo "::add-mask::$key"
-          git init -q ../ple
-          git -C ../ple fetch -q --depth 1 "$PLE_REPO" "$PLE_COMMIT"
-          git -C ../ple checkout -q FETCH_HEAD
-          MODEL_PROXY_KEY=$key ci/google_proxy.sh ../ple ../proxy "$MODEL"
-          echo "PROXY_KEY=$key" >> "$GITHUB_ENV"
-          echo "LIVE_BASE_URL=http://127.0.0.1:8080/v1" >> "$GITHUB_ENV"
+        run: ci/reach_model.sh "$MODEL"
       - name: Play
         env:
           LIVE_API_KEY: ${{ env.PROXY_KEY || secrets.MODEL_API_KEY }}

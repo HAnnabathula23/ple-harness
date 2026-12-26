@@ -47,7 +47,7 @@ CONFIGS = {
     "blind": "AUDIT_BLIND=1", "two-auditors": "AUDITORS=2",
     "two-engineers": "ENGINEERS=2"}
 # the hosted models take less context than the one of Stage 2
-LIMITS = "COMPACT_AT_TOKENS=110000,MAX_OUTPUT_TOKENS=16000"
+LIMITS = os.environ.get("LIVE_LIMITS", "COMPACT_AT_TOKENS=110000,MAX_OUTPUT_TOKENS=16000")
 
 
 def settings(config: str) -> dict[str, str]:
