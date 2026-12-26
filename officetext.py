@@ -29,6 +29,7 @@ from the files' own XML:
 
 from __future__ import annotations
 
+import collections
 import io
 import posixpath
 import re
@@ -842,6 +843,56 @@ MARKUPS = {
     13: "stamp", 14: "insertion mark", 15: "drawing", 17: "attached file", 28: "redaction"}
 FIELD = 20
 OVER_TEXT = (9, 10, 11, 12, 28)
+# notes, links, marks over text and pop-ups: they are not drawn with text
+NOT_DRAWN = (1, 2, 9, 10, 11, 12, 16)
+
+
+def pdf_drawn(pdf: Any, number: int, plain: str, told: list[str]) -> list[str]:
+  """The text in a page's stamps, signature boxes and fields.
+
+  It belongs to the annotations' pictures, which pdfium leaves out of the page's
+  text: "VOID" on a drawing, or who signed it and when. Once the annotations are
+  made a part of the page, it stands at the end of that text. This changes `pdf`.
+
+  Args:
+    pdf: The document, of pypdfium2.
+    number: The page, from 0.
+    plain: The page's text without it.
+    told: What pdf_markups() said about the page, so that nothing comes twice.
+
+  Returns:
+    One line, or none.
+  """
+  import pypdfium2.raw as c  # pylint: disable=g-import-not-at-top
+
+  page = pdf[number]
+  drawn = False
+  for n in range(c.FPDFPage_GetAnnotCount(page.raw)):
+    annot = c.FPDFPage_GetAnnot(page.raw, n)
+    if annot:
+      drawn = drawn or c.FPDFAnnot_GetSubtype(annot) not in NOT_DRAWN
+      c.FPDFPage_CloseAnnot(annot)
+  if not drawn or c.FPDFPage_Flatten(page.raw, 0) != c.FLATTEN_SUCCESS:
+    return []
+  page.close()
+  text = pdf[number].get_textpage().get_text_range()
+  if text.startswith(plain):
+    more = text[len(plain):].splitlines()
+  else:
+    rest = collections.Counter(plain.splitlines())
+    more = []
+    for line in text.splitlines():
+      if rest[line]:
+        rest[line] -= 1
+      else:
+        more.append(line)
+  known = " ".join(" ".join(told).split())
+  more = [" ".join(line.split()) for line in more]
+  # a tick or a cross is one letter of a font of signs
+  more = [m for m in more if len(re.findall(r"\w", m)) > 1 and m not in known]
+  if not more:
+    return []
+  return [f"[in stamps, signature boxes or fields: {' | '.join(more)[:1500]}]"]
 
 
 def pdf_markups(page: Any, textpage: Any) -> list[str]:

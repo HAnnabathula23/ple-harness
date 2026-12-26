@@ -49,6 +49,41 @@ def test_a_bad_page_costs_only_that_page():
     raise AssertionError("a document without a page that can be read")
 
 
+def one_page(*lines: str) -> bytes:
+  from reportlab.pdfgen import canvas
+  buf = io.BytesIO()
+  c = canvas.Canvas(buf)
+  for n, line in enumerate(lines):
+    c.drawString(72, 720 - 14 * n, line)
+  c.save()
+  return buf.getvalue()
+
+
+def test_words_that_a_line_end_split():
+  text = engtools.to_text("a.pdf", one_page(
+      "The walls shall be non-", "combustible and self-", "supporting, cast-in-",
+      "place. See the specifi-", "cation, or the Specification for 4-",
+      "2. A self-supporting, cast-in-place wall; trans-", "verse"))
+  # what the rest of the document tells, and the hyphen as printed where it does not
+  assert "be non-combustible and self-supporting, cast-in-place. See the specification," in text, text
+  assert "trans-verse" in text and "\ufffe" not in text, text
+  # both ways are there: the one that is there more often
+  text = engtools.to_text("a.pdf", one_page("A re-", "entry; reentry, re-entry, re-entry"))
+  assert "A re-entry; reentry" in text, text
+
+
+def test_letters_that_a_font_does_not_tell():
+  note = "[this page's text is not reliable"
+  assert note not in engtools.to_text("a.pdf", one_page("W14x90 is 90 lb/ft"))
+  import pypdfium2 as pdfium
+  read = pdfium.PdfTextPage.get_text_range
+  pdfium.PdfTextPage.get_text_range = lambda *a, **k: "0SVIQ\x04MTWYQ\x04HSPSV\x04WMX"
+  try:
+    assert note in engtools.to_text("a.pdf", one_page("Lorem ipsum dolor sit"))
+  finally:
+    pdfium.PdfTextPage.get_text_range = read
+
+
 def test_docx_roundtrip():
   md = """# Settlement Verification Memo
 

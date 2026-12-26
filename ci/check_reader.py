@@ -89,7 +89,8 @@ def main(folder: str, other: str = "", show: str = "") -> int:
         ("changes", r"^\[tracked changes"), ("struck out", r"~~"),
         ("hidden", r"\(hidden\)|hidden sheet|hidden slide|hidden text"),
         ("text boxes", r"\[text box"), ("charts", r"^\[chart"), ("pictures", r"\[picture"),
-        ("notes", r"^\[(?:foot|end)notes\]"), ("form fields", r"^\[form field")):
+        ("notes", r"^\[(?:foot|end)notes\]"), ("form fields", r"^\[form field"),
+        ("drawn text", r"^\[in stamps"), ("fonts without letters", r"^\[this page's text is not")):
       found[sign] += bool(re.search(pattern, text, re.M))
     twin = os.path.join(other, os.path.splitext(name)[0].replace(os.sep, "__") + ".txt")
     if other and kind in (".docx", ".docm", ".pdf") and os.path.exists(twin):
@@ -99,7 +100,7 @@ def main(folder: str, other: str = "", show: str = "") -> int:
       if sum(want.values()) >= 5:
         missing = want - have
         share.append((1 - sum(missing.values()) / sum(want.values()), name,
-                      list(missing)[:12] if show else ""))
+                      list(missing)[:12] if show else "", sum(want.values())))
       want, have = labels(theirs), labels(text)
       if want:
         numbers.append((1 - sum((want - have).values()) / sum(want.values()),
@@ -112,7 +113,12 @@ def main(folder: str, other: str = "", show: str = "") -> int:
   if share:
     print(f"\nthe other program's words that are there: mean {sum(x[0] for x in share) / len(share):.4f}"
           f" over {len(share)} files; the lowest:")
-    print("\n".join(f"  {s:.3f} {n} {m}" for s, n, m in sorted(share)[:25]))
+    print("\n".join(f"  {s:.3f} {n} {m}" for s, n, m, _ in sorted(share)[:25]))
+    long = sorted(x for x in share if x[3] >= 300)
+    if long:
+      print(f"\nin those with 300 words or more: mean {sum(x[0] for x in long) / len(long):.4f}"
+            f" over {len(long)} files; the lowest:")
+      print("\n".join(f"  {s:.3f} of {k:5} {n} {m}" for s, n, m, k in long[:30]))
     total = sum(x[1] for x in numbers)
     print(f"\nits numbered lines that are there: {sum(x[0] * x[1] for x in numbers) / max(1, total):.4f}"
           f" of {total} in {len(numbers)} files; the lowest:")

@@ -32,6 +32,7 @@ Every function takes and returns plain values so it can be tested on its own.
 from __future__ import annotations
 
 import base64
+import collections
 import csv
 import datetime
 import email
@@ -137,12 +138,21 @@ def pdf_text(data: bytes, pages: Any = None) -> str:
             f"--- page {i + 1} ---\n(this page could not be read:"
             f" {type(exc).__name__}: {str(exc)[:100]})")
         continue
+      plain = text
       text = re.sub(r"[ \t]+\n", "\n", text.replace("\r\n", "\n")).strip()
       if len(text) < 80:
         sparse += 1
       parts.append(f"--- page {i + 1} ---\n{text or '(no text layer)'}")
+      codes = sum(ch == "\ufffd" or ch < " " and ch not in "\n\t" for ch in text)
+      if codes > max(2, 0.03 * len(text)):
+        parts.append(
+            "[this page's text is not reliable: a font of it does not say which"
+            " letters it has; look at the page with view_pages]")
+      told = []
       try:
-        parts += officetext.pdf_markups(page, textpage)
+        told = officetext.pdf_markups(page, textpage)
+        parts += told
+        parts += officetext.pdf_drawn(pdf, i, plain, told)
       except Exception as exc:  # pylint: disable=broad-exception-caught
         parts.append(f"[markups not read: {type(exc).__name__}]")
     if failed and len(failed) == len(chosen):
@@ -157,9 +167,29 @@ def pdf_text(data: bytes, pages: Any = None) -> str:
           f"[pages not shown: ask for them with pages=, e.g. pages='"
           f"{chosen[-1] + 2 if chosen else 1}-{count}']"
       )
-    return "\n".join(parts)
+    return _mended("\n".join(parts))
   finally:
     pdf.close()
+
+
+def _mended(text: str) -> str:
+  """Joins the words that a line end split.
+
+  pdfium writes U+FFFE for the hyphen, so that nobody finds "non-combustible" or
+  "specification". Whether the hyphen belongs to the word, the rest of the
+  document may tell; if not, it stays.
+  """
+  if "\ufffe" not in text:
+    return text
+  known = collections.Counter(re.findall(r"\w+(?:-\w+)*", text.lower()))
+
+  def joined(m: re.Match[str]) -> str:
+    whole, parted = m[1] + m[2], f"{m[1]}-{m[2]}"
+    return whole if known[whole.lower()] > known[parted.lower()] else parted
+
+  for _ in range(3):  # a long word may be split more than once
+    text = re.sub(r"(\w+(?:-\w+)*)\ufffe(\w+(?:-\w+)*)", joined, text)
+  return text.replace("\ufffe", "-")
 
 
 def _pdf_contents(pdf: Any) -> list[str]:

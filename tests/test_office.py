@@ -377,6 +377,39 @@ def test_pdf_markups():
   assert "W14x109" in index.search(checks.CHANGE)
 
 
+def test_pdf_stamps():
+  from reportlab.pdfgen import canvas
+  out = io.BytesIO()
+  c = canvas.Canvas(out)
+  c.drawString(100, 700, "FOOTING SCHEDULE, Rev B")
+  c.acroForm.textfield(name="Inspector", value="R. Adeyemi", x=100, y=500)
+  c.save()
+  pdf = pdfium.PdfDocument(out.getvalue())
+  page = pdf[0]
+  annot = raw.FPDFPage_CreateAnnot(page.raw, raw.FPDF_ANNOT_STAMP)
+  raw.FPDFAnnot_SetRect(annot, raw.FS_RECTF(100, 330, 400, 290))
+  for n, line in enumerate(("VOID", "Superseded by Rev C, 2026-09-03")):
+    words = raw.FPDFPageObj_NewTextObj(pdf.raw, b"Helvetica", 12)
+    data = ctypes.create_string_buffer(line.encode("utf-16-le") + b"\0\0")
+    assert raw.FPDFText_SetText(words, ctypes.cast(data, ctypes.POINTER(raw.FPDF_WCHAR)))
+    raw.FPDFPageObj_Transform(words, 1, 0, 0, 1, 110, 316 - 14 * n)
+    assert raw.FPDFAnnot_AppendObject(annot, words)
+  raw.FPDFPage_CloseAnnot(annot)
+  data = saved(pdf)
+  assert "VOID" not in pdfium.PdfDocument(data)[0].get_textpage().get_text_range()
+  drawn = "[in stamps, signature boxes or fields: VOID | Superseded by Rev C, 2026-09-03]"
+  text = lines(data, "a.pdf")
+  # what the field holds is not said twice
+  assert drawn in text and sum("Adeyemi" in line for line in text) == 1, text
+  # also where the page's own text then stands in another order
+  pdf = pdfium.PdfDocument(data)
+  read = engtools.officetext.pdf_drawn
+  assert read(pdf, 0, "Rev B\r\nFOOTING SCHEDULE, Rev B",
+              ["[form field Inspector: R. Adeyemi]"]) == [drawn]
+  known = ["FOOTING SCHEDULE, Rev B, R. Adeyemi"]
+  assert not read(pdfium.PdfDocument(out.getvalue()), 0, "", known)
+
+
 def test_slides():
   pres = pptx.Presentation()
   slide = pres.slides.add_slide(pres.slide_layouts[6])
