@@ -303,6 +303,23 @@ async def test_auditor_always_answers(d):
   assert await agent.audit(list(first), True) == "No defects found."
   assert [choice for choice, _ in asked] == ["auto", "none"]
   assert thought == [False, True]
+  # an answer that the output limit cut off is no list of findings yet
+  asked.clear()
+  thought.clear()
+  half = reply("I will check the loads and")
+  half.finish = "length"
+  model(half, reply("", ("bash", {"command": "echo 60"})), reply("1. 60 A."))
+  assert await agent.audit(list(first), True) == "1. 60 A."
+  assert thought == [False, True, False]
+  said, more = asked[1][1][-2:]
+  assert said["content"] == "I will check the loads and" and more[
+      "content"].startswith("Your last reply was cut off"), more
+  asked.clear()
+  model(reply("", ("bash", {"command": "echo 60"})), half, reply("1. 60 A."))
+  assert await agent.audit(list(first), True, 1) == "1. 60 A."
+  assert [choice for choice, _ in asked] == ["auto", "none", "none"]
+  now = [m["content"] for m in asked[-1][1] if "Answer now" in str(m["content"])]
+  assert len(now) == 1 and now[0].startswith("Your last reply was cut off"), now
   # the same at its last turn, and with results of its own first: both answers
   # are asked for once more, and the last message asks for it only once
   asked.clear()
@@ -565,6 +582,17 @@ async def test_second_check(d):
   text = "No defects in the tables, but: 1. The memo is missing. " + "x" * 300
   assert harness.findings(text) == text
   assert harness.findings("**No defects found.**") == ""
+  # clean work, with a summary before or after: nothing for a second round
+  fine = "The totals in both files agree with the sources. " * 10
+  assert not harness.findings("No defects found.\n\n" + fine)
+  assert not harness.findings(fine + "\n\nNo defects found. All limits hold.")
+  for text in (
+      "No defects found. " + fine + "However, the drawing did not open.",
+      "1. a.csv: the total is 1290, correct is 1291.\nNo other defects found.",
+      "1. a.csv: the total is 1290, correct is 1291.\n\nNo defects found.",
+      "The total in a.csv is 1290, not 1291. No defects found in b.csv.",
+  ):
+    assert harness.findings(text) == text, text
 
 
 @in_folder

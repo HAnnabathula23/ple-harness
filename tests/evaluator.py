@@ -53,7 +53,9 @@ class Box:
         self.root + "/home", self.root + "/tmp")
     os.makedirs(self.root + "/tmp/home", exist_ok=True)
     self.env = {
-        **{k: v for k, v in os.environ.items() if k not in KEYS},
+        # XDG_CONFIG_HOME would send LibreOffice to a folder it cannot write to
+        **{k: v for k, v in os.environ.items()
+           if k not in KEYS and not k.startswith("XDG_")},
         "HOME": home, "TMPDIR": temp, "MPLCONFIGDIR": temp,
         "PYTHONDONTWRITEBYTECODE": "1",
         "PATH": os.path.dirname(sys.executable) + os.pathsep + os.environ["PATH"]}

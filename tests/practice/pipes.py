@@ -65,6 +65,9 @@ SIGNS = {
     "load": (r"CC-3", r"\b41\b|RFI-?\s?0?12"), "friction": (r"\b300\b|Addendum",),
     "riser": (r"S3|riser", r"\b48\b|field report"), "chiller": (r"\b71\b|submittal",),
     "future": (r"CC-9|future", r"pump|duty|head"),
+    # the pump's flow is right, but the friction is that of the design flow: a
+    # mistake that a model made, and that the auditor then confirmed
+    "case": (r"head|friction", r"\b198(\.\d+)?\b|installed|design flow|CC-9|future"),
 }
 
 
@@ -109,15 +112,15 @@ def answer(missed: tuple[str, ...] = ()) -> dict:
         if (dn >= 40 or not layout[s][3])
         and velocity(flow, dn) <= (1.2 if dn <= 50 else 2.4)
         and friction(flow, dn) <= now["friction"])
-  heads = {}
+  heads, flows = {}, design if "case" in missed else present
   for segment, (_, _, _, coil) in layout.items():
     if coil and coil not in absent:
-      pipe = sum(2 * (layout[s][1] + layout[s][2]) * friction(present[s], sizes[s])
+      pipe = sum(2 * (layout[s][1] + layout[s][2]) * friction(flows[s], sizes[s])
                  for s in above(segment)) / 1000
       heads[coil] = 1.1 * pipe + drops[coil] + VALVE + now["chiller"]
   worst = max(heads, key=heads.get)
   return {
-      "layout": layout, "present": present, "way": above(next(
+      "layout": layout, "flows": flows, "way": above(next(
           s for s, r in layout.items() if r[3] == worst)),
       "drop": drops[worst], "chiller": now["chiller"], "limit": now["friction"],
       "friction": friction, "installed": len(COILS) - len(absent),
@@ -212,10 +215,10 @@ def deliver(app: str, missed: tuple[str, ...] = ()) -> str:
                   (f"=B{n}/1000/(PI()/4*(D{n}/1000)^2)", round(v, 4)),
                   (f"=9810*10.67*(B{n}/1000)^1.852/(140^1.852*(D{n}/1000)^4.8704)",
                    round(r, 3)), a["limit"]])
-  path = [["Segment on the way to the critical coil", "Flow, installed coils (L/s)",
+  path = [["Segment on the way to the critical coil", "Flow (L/s)",
            "Length (m)", "Fittings (m)", "Friction (Pa/m)", "Supply and return (kPa)"]]
   for n, s in enumerate(a["way"], 2):
-    flow, dn = a["present"][s], a["rows"][s][1]
+    flow, dn = a["flows"][s], a["rows"][s][1]
     rate, (_, length, fit, _) = a["friction"](flow, dn), a["layout"][s]
     path.append([s, round(flow, 4), length, fit, round(rate, 4),
                  (f"=2*(C{n}+D{n})*E{n}/1000", round(2 * (length + fit) * rate / 1000, 4))])

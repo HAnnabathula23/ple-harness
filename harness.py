@@ -514,8 +514,8 @@ below; you see the task statement, the text of their files and their summary, bu
 documents. List concrete defects only: missing deliverables or sections, a wrong file name, format or location, \
 questions left unanswered or answered without a definite value or decision, numbers that look wrong (say why), unit \
 errors, violated constraints, internal inconsistencies between files, placeholders. Be specific (file, section, \
-value). Do not praise and do not restate the task. If nothing is wrong, answer "No defects found." Stay under 400 \
-words."""
+value). Do not praise and do not restate the task. If nothing is wrong, answer "No defects found." and nothing else. \
+Stay under 400 words."""
 
 AUDITOR_SYSTEM = """You are the independent checking engineer for a project deliverable. A colleague did the task \
 below. You see the task statement, the text of their files and their summary, and you can open and search the \
@@ -532,7 +532,7 @@ superseded or misread input, a missing deliverable, section or answer, a wrong n
 that contradict each other. For each give the file, what is wrong, the correct value, and the document and clause or \
 page that shows it. Say "unsure" where you could not confirm something. Work done inside the task's own applications \
 shows only as calls, where the first message lists them: compare these with the actions the task asks for. No praise. \
-If nothing is wrong, answer "No defects found." Stay under 500 words."""
+If nothing is wrong, answer "No defects found." and nothing else. Stay under 500 words."""
 
 # with AUDIT_BLIND: the end of the auditor's first message, and its second one
 BLIND_NOTE = """
@@ -552,6 +552,18 @@ Where the two differ, find out who is right before you report a defect. Report t
 results."""
 
 NO_DEFECTS = re.compile(r"\W*no (?:further |remaining |other )?defects\b", re.I)
+# the same as a sentence of its own, after a summary of what was checked
+NONE_FOUND = re.compile(
+    r"(?:^|[.:;*]\s*|\n\W*)no defects (?:were )?found\W*(?:[.*]|\n|$)", re.I
+)
+# signs that the summary around it still reports something
+DOUBT = re.compile(
+    r"\b(?:however|except|although|otherwise|unsure|unconfirmed|unverified"
+    r"|(?:could|can|did) ?not|can't|couldn't|unable|should|minor|missing|wrong"
+    r"|incorrect|mismatch|instead of)\b",
+    re.I,
+)
+LISTED = re.compile(r"^\W*\d+[.)]\W", re.M)
 
 # what the auditor's prompt says of applications that hold something
 AUDIT_APPS = """ mcp_call lets you look into the task's own applications, with these tools only: {names}. Their \
@@ -1145,7 +1157,11 @@ def passing(error: Exception) -> bool:
 
 def findings(said: str) -> str:
   """Returns a review, or "" if all it says is that nothing is wrong."""
-  return "" if len(said) < 300 and NO_DEFECTS.match(said) else said
+  if NO_DEFECTS.match(said):
+    return said if len(said) >= 300 and DOUBT.search(said) else ""
+  if NONE_FOUND.search(said):
+    return said if DOUBT.search(said) or LISTED.search(said) else ""
+  return said
 
 
 def clip(text: str, limit: int = TOOL_RESULT_CHARS) -> str:
@@ -2748,7 +2764,7 @@ changed "$(pwd)" /app /filesystem /workdir /workspace /data /output
     names = {t["function"]["name"] for t in tools} | {*readers}
     # leave the agent time to act on the findings
     reserve = self.finish_margin + VERIFY_MIN_SEC / 2
-    seen, turn, brief = 0, 0, False
+    seen, turn, brief, cut = 0, 0, False, ""
     while turn <= turns:
       left = self.session.time_left()
       if left is not None and left < reserve + 30:
@@ -2761,10 +2777,19 @@ changed "$(pwd)" /app /filesystem /workdir /workspace /data /output
         messages.append({
             "role": "user",
             "content": (
-                f"Answer now with your {'results so far' if own else 'findings'}"
-                " (no tool call)."
+                f"{cut}Answer now with your"
+                f" {'results so far' if own else 'findings'} (no tool call)."
             ),
         })
+      elif cut:
+        messages.append({
+            "role": "user",
+            "content": (
+                f"{cut}Go on: use your tools where you still need them, or give"
+                f" all your {'results' if own else 'findings'}."
+            ),
+        })
+      cut = ""
       try:
         reply = await self.ask(
             messages,
@@ -2799,6 +2824,17 @@ changed "$(pwd)" /app /filesystem /workdir /workspace /data /output
         if last:
           messages.pop()
         brief, turn = True, max(turn, int(0.6 * turns) + 1) if own else turns
+        continue
+      if reply.finish == "length" and not (brief or reply.calls):
+        # the start of an answer, or only a plan of what to check: go on, once
+        if last:
+          messages.pop()
+        messages.append({"role": "assistant", "content": visible(reply.text)})
+        brief, cut = True, (
+            "Your last reply was cut off at the output limit, so think less"
+            " before this one. "
+        )
+        turn += not last
         continue
       brief = False
       if own and (last or not reply.calls):
