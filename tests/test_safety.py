@@ -239,13 +239,15 @@ async def test_good_copies(d):
 @in_folder
 async def test_auditor_always_answers(d):
   agent = harness.Agent(Session(d))
-  asked = []
+  asked, thought = [], []
 
   def model(*steps):
     steps = list(steps)
 
-    async def stream(messages, tool_choice, reserve, head=None, tools=None):
+    async def stream(messages, tool_choice, reserve, head=None, tools=None,
+                     brief=False):
       del reserve, head, tools
+      thought.append(brief)
       asked.append((tool_choice, json.loads(json.dumps(messages))))
       step = steps.pop(0)
       if isinstance(step, Exception):
@@ -267,8 +269,20 @@ async def test_auditor_always_answers(d):
   # its whole output goes to hidden reasoning: it is asked once more
   asked.clear()
   model(reply(""), reply("No defects found."))
+  thought.clear()
   assert await agent.audit(list(first), True) == "No defects found."
   assert [choice for choice, _ in asked] == ["auto", "none"]
+  assert thought == [False, True]
+  # the same at its last turn, and with results of its own first: both answers
+  # are asked for once more, and the last message asks for it only once
+  asked.clear()
+  model(reply(""), reply("50 A."), reply(""), reply("1. The breaker is 60 A."))
+  said = await agent.audit(list(first), True, 4, "Compare.")
+  assert said == "1. The breaker is 60 A.", said
+  assert [choice for choice, _ in asked] == ["auto", "none", "none", "none"]
+  ends = [m["content"] for m in asked[-1][1] if m["role"] == "user"]
+  assert [e[:16] for e in ends] == [
+      "u", "Answer now with ", "Compare.", "Answer now with "], ends
   # the endpoint never takes the prompt: no findings, and no endless loop
   model(*[harness.StreamBadRequest("context size exceeded")] * 9)
   waits, harness.RETRY_WAITS = harness.RETRY_WAITS, (0, 0, 0, 0, 0)
@@ -285,8 +299,9 @@ def scripted(agent, steps: list, up: bool = False) -> list:
   """
   sent = []
 
-  async def stream(messages, tool_choice, reserve, head=None, tools=None):
-    del tool_choice, reserve, head, tools
+  async def stream(messages, tool_choice, reserve, head=None, tools=None,
+                   brief=False):
+    del tool_choice, reserve, head, tools, brief
     if messages and messages[0]["content"] == "Reply with the word ready.":
       if up:
         return reply("ready")
@@ -710,6 +725,55 @@ def test_garbled_answers():
     harness.client, harness.RETRY_WAITS = kept
 
 
+def test_less_thinking():
+  """The level is sent for that call only, and dropped if it is refused."""
+  bodies, refuse = [], [False]
+
+  async def serve(reader, writer):
+    head = (await reader.readuntil(b"\r\n\r\n")).lower()
+    size = int(re.search(rb"content-length: *(\d+)", head).group(1))
+    bodies.append(json.loads(await reader.readexactly(size)))
+    if refuse[0] and "reasoning_effort" in bodies[-1]:
+      said = b'{"error": {"message": "Unknown parameter: reasoning_effort"}}'
+      writer.write(b"HTTP/1.1 400 Bad Request\r\nconnection: close\r\n"
+                   b"content-type: application/json\r\n\r\n" + said)
+    else:
+      writer.write(b"HTTP/1.1 200 OK\r\nconnection: close\r\n"
+                   b"content-type: text/event-stream\r\n\r\ndata: " + json.dumps({
+                       "id": "1", "object": "chat.completion.chunk", "created": 1,
+                       "model": "m", "choices": [{
+                           "index": 0, "delta": {"content": "ok"},
+                           "finish_reason": "stop"}]}).encode() + b"\n\n")
+    await writer.drain()
+    writer.close()
+
+  async def run():
+    server = await asyncio.start_server(serve, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    harness.client = harness.openai.AsyncOpenAI(
+        base_url=f"http://127.0.0.1:{port}/v1", api_key="x", max_retries=0)
+    agent = harness.Agent(Session("/"))
+    agent.effort = {}
+    agent.messages = [{"role": "user", "content": "go"}]
+    levels = lambda: [b.get("reasoning_effort") for b in bodies]  # noqa: E731
+    agent.brief = 1
+    assert (await agent.complete()).text == "ok"
+    agent.brief = 0
+    assert (await agent.complete()).text == "ok" and levels() == ["low", None]
+    bodies.clear()
+    refuse[0], agent.brief = True, 2
+    assert (await agent.complete()).text == "ok"
+    assert (await agent.complete()).text == "ok" and not agent.can_brief
+    assert levels() == ["low", None, None], levels()
+    server.close()
+
+  kept = harness.client
+  try:
+    asyncio.run(run())
+  finally:
+    harness.client = kept
+
+
 @in_folder
 async def test_empty_replies(d):
   agent = harness.Agent(Session(d))
@@ -718,6 +782,25 @@ async def test_empty_replies(d):
       reply("Done.")])
   assert await agent.run() == "Done."
   assert sent[1][-1]["content"].startswith("Your last reply was empty")
+  # replies that were all thinking: as many calls after one of them think less
+  agent = harness.Agent(Session(d))
+  lost = reply("")
+  lost.finish, lost.reasoning = "length", "x" * 9000 + "so the beam is 3.2 m."
+  look = reply("", ("bash", {"command": "echo '{}' > output/a.json"}))
+  sent = scripted(agent, [lost, look, look, lost, lost, look, look, look, look,
+                          reply("Done.")])
+  briefs, take = [], agent.stream
+
+  async def stream(messages, tool_choice, reserve, head=None, **how):
+    briefs.append(how.get("brief"))
+    return await take(messages, tool_choice, reserve, head)
+
+  agent.stream = stream
+  assert await agent.run() == "Done."
+  assert briefs == [False, True, False, False, True, True, True, True, False, False], briefs
+  told = sent[1][-1]["content"]
+  assert "32000 output tokens for thinking" in told and "beam is 3.2 m" in told
+  assert len(told) < 7000
   # with an answer in hand it does not wait as long
   agent.answered, agent.session.final_message = True, "Done."
   sent = scripted(agent, [reply("")] * 9)

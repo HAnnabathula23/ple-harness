@@ -86,7 +86,8 @@ def agent(server: Server, notes: str | None = "Notes: F1 is 3.3 m wide."):
   a.messages = [{"role": "system", "content": "s" * 8000},
                 {"role": "user", "content": "t" * 8000}]
 
-  async def stream(messages, tool_choice, reserve, head=None, tools=None):
+  async def stream(messages, tool_choice, reserve, head=None, tools=None,
+                   brief=False):
     server.asked.append((tool_choice, messages))
     size = server.read(messages)
     reply = harness.Reply()

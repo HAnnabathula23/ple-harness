@@ -179,6 +179,8 @@ MAX_EFFORT_MODELS = ("claude", "glm", "gpt-6", "deepseek-v4")
 EFFORT = os.environ.get("REASONING_EFFORT") or (
     "max" if any(m in MODEL.lower() for m in MAX_EFFORT_MODELS) else "high"
 )
+LESS_THINKING = "low"  # the level after a reply that was all thinking
+EFFORT_REFUSED = re.compile(r"reasoning[._]effort")
 # OpenAI's GPT-6 models only support function tools combined with
 # reasoning_effort on the Responses API. Other models also switch to
 # /v1/responses if /v1/chat/completions returns a 400 directing them there.
@@ -326,7 +328,8 @@ client = openai.AsyncOpenAI(
     base_url=os.environ.get("MODEL_BASE_URL"),
     api_key=os.environ.get("MODEL_API_KEY") or "none",
     max_retries=0,
-    timeout=900,
+    # a model that hides its thinking may send nothing while it thinks
+    timeout=1200,
 )
 
 SYSTEM = """You are an expert engineer working on a task in a Linux container. Your tools act inside it: bash (it \
@@ -633,6 +636,17 @@ EMPTY_PROMPT = (
     " arguments, for example by writing a long file in parts. When the task is"
     " done, answer with your summary of the deliverables."
 )
+
+# after a reply that was all thinking. An endpoint may show its thinking: the end
+# of it is given back then
+THOUGHT_PROMPT = (
+    "Your last reply used all of its {limit} output tokens for thinking and was"
+    " cut off before any text or tool call, so nothing was done. Do not work"
+    " everything out in one reply. Take one step now: call a tool that settles"
+    " the next open point, or write down what you have so far, in a file or as"
+    " notes, and go on from there."
+)
+THOUGHT_CHARS = 6000
 
 RESTART_PROMPT = """[harness] The model endpoint refused the conversation so far, so it goes on in this new one. \
 Nothing in the container is lost.
@@ -1769,6 +1783,10 @@ class Agent:
         if EFFORT.lower() in ("default", "none")
         else {"reasoning_effort": EFFORT}
     )
+    # replies that were all thinking. As many calls after one of them ask for
+    # little of it (LESS_THINKING), as long as the endpoint knows that word
+    self.lost = self.brief = 0
+    self.can_brief = True
     # whether calls go to the Responses API rather than Chat Completions
     self.responses = MODEL.lower().startswith(RESPONSES_MODELS)
     self.finish_margin = FINISH_MARGIN_SEC
@@ -1994,9 +2012,21 @@ class Agent:
           return text or self.session.final_message
         nudges += 1  # only consecutive empty turns end the run
         await self.session.log(f"empty reply, finish reason {reply.finish}")
-        self.messages.append({"role": "user", "content": EMPTY_PROMPT})
+        say = EMPTY_PROMPT
+        if reply.finish == "length":
+          self.lost += 1
+          self.brief = self.lost
+          say = THOUGHT_PROMPT.format(limit=self.max_output)
+          if reply.reasoning.strip():
+            say += (
+                "\n\nYour thinking ended with:\n<thinking>\n..."
+                + clean(reply.reasoning[-THOUGHT_CHARS:])
+                + "\n</thinking>"
+            )
+        self.messages.append({"role": "user", "content": say})
         continue
       nudges, head = 0, ""
+      self.brief = max(0, self.brief - 1)
       for call, args in zip(reply.calls.values(), arguments):
         result = (
             await self.run_tool(call["name"], args)
@@ -2670,7 +2700,7 @@ changed "$(pwd)" /app /filesystem /workdir /workspace /data /output
     names = {t["function"]["name"] for t in tools}
     # leave the agent time to act on the findings
     reserve = self.finish_margin + VERIFY_MIN_SEC / 2
-    seen, turn = 0, 0
+    seen, turn, brief = 0, 0, False
     while turn <= turns:
       left = self.session.time_left()
       if left is not None and left < reserve + 30:
@@ -2689,7 +2719,11 @@ changed "$(pwd)" /app /filesystem /workdir /workspace /data /output
         })
       try:
         reply = await self.ask(
-            messages, "none" if last else "auto", reserve, tools=tools
+            messages,
+            "none" if last else "auto",
+            reserve,
+            tools=tools,
+            brief=brief,
         )
       except (openai.OpenAIError, asyncio.TimeoutError) as exc:
         await self.session.log(f"audit call failed: {str(exc)[:200]}")
@@ -2712,9 +2746,13 @@ changed "$(pwd)" /app /filesystem /workdir /workspace /data /output
           continue
         break
       await self.report(reply)
-      if not (last or reply.calls or visible(reply.text)):
-        turn = turns  # its output went to hidden reasoning: ask again
+      if not (brief or reply.calls or visible(reply.text)):
+        # its output went to hidden reasoning: ask for the answer, once
+        if last:
+          messages.pop()
+        brief, turn = True, max(turn, int(0.6 * turns) + 1) if own else turns
         continue
+      brief = False
       if own and (last or not reply.calls):
         await self.session.log(f"audit: own results after {turn + 1} turn(s)")
         messages += [
@@ -3691,7 +3729,9 @@ changed "$(pwd)" /app /filesystem /workdir /workspace /data /output
     alive = False  # it answers, but not to this conversation
     while True:
       try:
-        reply = await self.stream(self.messages, tool_choice, reserve, head)
+        reply = await self.stream(
+            self.messages, tool_choice, reserve, head, brief=self.brief > 0
+        )
         if reply.finish is None:
           raise StreamCut("the stream ended without a finish reason")
         await self.record(reply)
@@ -3764,6 +3804,7 @@ changed "$(pwd)" /app /filesystem /workdir /workspace /data /output
       tool_choice: str,
       reserve: float,
       tools: list[dict[str, Any]] | None = None,
+      brief: bool = False,
   ) -> Reply:
     """Makes a call beside the conversation, again while the endpoint is busy.
 
@@ -3772,6 +3813,7 @@ changed "$(pwd)" /app /filesystem /workdir /workspace /data /output
       tool_choice: `"auto"` or `"none"`.
       reserve: Seconds to hold back before the session deadline.
       tools: The tools it offers; default the agent's.
+      brief: Whether to ask for little thinking.
 
     Returns:
       The completed `Reply`.
@@ -3785,7 +3827,9 @@ changed "$(pwd)" /app /filesystem /workdir /workspace /data /output
     began = time.monotonic()
     while True:
       try:
-        reply = await self.stream(messages, tool_choice, reserve, tools=tools)
+        reply = await self.stream(
+            messages, tool_choice, reserve, tools=tools, brief=brief
+        )
         if reply.finish is None:
           raise StreamCut("the stream ended without a finish reason")
         return reply
@@ -3914,7 +3958,7 @@ changed "$(pwd)" /app /filesystem /workdir /workspace /data /output
     Returns:
       `True` if `reasoning_effort` was being sent and is now dropped.
     """
-    if not self.effort or not re.search(r"reasoning[._]effort", error):
+    if not self.effort or not EFFORT_REFUSED.search(error):
       return False
     self.effort = {}
     return True
@@ -4046,6 +4090,7 @@ changed "$(pwd)" /app /filesystem /workdir /workspace /data /output
       reserve: float,
       head: str | None = None,
       tools: list[dict[str, Any]] | None = None,
+      brief: bool = False,
   ) -> Reply:
     """Streams a single chat completion call up to `reserve` seconds before end.
 
@@ -4074,13 +4119,16 @@ changed "$(pwd)" /app /filesystem /workdir /workspace /data /output
     left = self.session.time_left()
     self.max_output = self.output_limit()
     reply = Reply()
+    offered = tools
     tools = self.tools if tools is None else tools
     # a call without tools (the reviewer) sends neither tools nor tool_choice
     offer = {"tools": tools, "tool_choice": tool_choice} if tools else {}
+    brief = brief and self.can_brief
+    effort = {"reasoning_effort": LESS_THINKING} if brief else self.effort
 
     async def read():
       if self.responses:
-        await self.respond(reply, messages, tool_choice, tools)
+        await self.respond(reply, messages, tool_choice, tools, effort)
         return
       stream = await client.chat.completions.create(
           model=MODEL,
@@ -4088,7 +4136,7 @@ changed "$(pwd)" /app /filesystem /workdir /workspace /data /output
           **offer,
           stream=True,
           stream_options={"include_usage": True},
-          **self.effort,
+          **effort,
           **{self.token_limit: self.max_output},
       )
       async for chunk in stream:
@@ -4118,6 +4166,9 @@ changed "$(pwd)" /app /filesystem /workdir /workspace /data /output
         raise
       raise CutOff() from None
     except openai.APIError as exc:
+      if brief and EFFORT_REFUSED.search(str(exc)):
+        self.can_brief = False
+        return await self.stream(messages, tool_choice, reserve, head, offered)
       # the SDK raises an error sent inside a chat stream as an APIError
       said = {
           "message": getattr(exc, "message", None) or str(exc),
@@ -4148,7 +4199,8 @@ changed "$(pwd)" /app /filesystem /workdir /workspace /data /output
       reply: Reply,
       messages: list[dict[str, Any]],
       tool_choice: str,
-      tools: list[dict[str, Any]] | None = None,
+      tools: list[dict[str, Any]],
+      effort: dict[str, str],
   ) -> None:
     """Streams a single Responses API call into `reply`.
 
@@ -4167,8 +4219,7 @@ changed "$(pwd)" /app /filesystem /workdir /workspace /data /output
       StreamCut: If the stream reports a transient error.
       StreamBadRequest: If the stream reports a non-retryable bad request.
     """
-    effort = self.effort.get("reasoning_effort")
-    tools = self.tools if tools is None else tools
+    level = effort.get("reasoning_effort")
     offer = (
         {
             "tools": [
@@ -4188,7 +4239,7 @@ changed "$(pwd)" /app /filesystem /workdir /workspace /data /output
         store=False,
         include=["reasoning.encrypted_content"],
         max_output_tokens=self.max_output,
-        **({"reasoning": {"effort": effort}} if effort else {}),
+        **({"reasoning": {"effort": level}} if level else {}),
     )
     async for event in stream:
       kind = getattr(event, "type", "")

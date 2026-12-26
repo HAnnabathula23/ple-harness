@@ -298,7 +298,7 @@ def test_agent_reads_cad_and_archives():
     # the reviewer sees each file once, the archive's own files included
     asked = []
 
-    async def audit(messages, code, _):
+    async def audit(messages, code, *_):
       assert not code, "no shell for the auditor when the copies failed"
       asked.append(messages[1]["content"])
       return "fine"

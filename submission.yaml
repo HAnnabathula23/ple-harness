@@ -11,6 +11,8 @@ serve: /opt/harness/venv/bin/python {src}/serve.py
 env:
   # no reasoning_effort is sent, so the gateway uses the model's highest level
   REASONING_EFFORT: "default"
+  # Neon's maximum. Thinking counts too, and a reply cut off in it is lost
+  MAX_OUTPUT_TOKENS: "65536"
   # late: early compaction loses requirements (see README.md)
   COMPACT_AT_TOKENS: "200000"
   ENG_PROMPT: "1"
