@@ -44,7 +44,8 @@ ple-harness additions (each can be switched off for ablations):
   conversation that sees the task and the produced files lists defects. With
   `AUDIT_TURNS` (default `12`, `0` for a single call) it can also read and
   search the project's documents and, with `AUDIT_BASH`, run calculations in a
-  scratch folder.
+  scratch folder. With `AUDIT_BLIND` (default `0`) it is shown the files only
+  after it has worked out the values and results for itself.
 - `FILE_CHECKS` (default `1`): the harness opens the produced files itself and
   reports the ones that are broken, stale or unfinished. It keeps a copy of
   the deliverables that open, and puts one back if a later step breaks it.
@@ -118,6 +119,8 @@ AUDIT_TURNS = int(os.environ.get("AUDIT_TURNS", "12") or 0)
 # whether the auditor may run code. It works in AUDIT_DIR; the produced files
 # are copied to AUDIT_KEEP first and put back if it changes them.
 AUDIT_BASH = _flag("AUDIT_BASH", True)
+# whether it works out its own results before it is shown the files
+AUDIT_BLIND = _flag("AUDIT_BLIND", False)
 AUDIT_DIR = "/tmp/audit"
 AUDIT_KEEP = "/tmp/.harness_audit"
 AUDIT_KEEP_BYTES = 500_000_000  # with more than that it gets no shell
@@ -436,7 +439,8 @@ CALLS_NOTE = """
 Your calls that may have changed something in the task's own applications, in order:
 {calls}
 Check that every action the task asks for there (send, reply, log, open, close, file, update) is among them, succeeded, \
-and has the right content.
+and has the right content. To correct one, change the record you made rather than adding a second, and remove a \
+duplicate.
 """
 
 NO_CALLS_NOTE = """
@@ -518,6 +522,23 @@ that contradict each other. For each give the file, what is wrong, the correct v
 page that shows it. Say "unsure" where you could not confirm something. Work done inside the task's own applications \
 shows only as calls, where the first message lists them: compare these with the actions the task asks for. No praise. \
 If nothing is wrong, answer "No defects found." Stay under 500 words."""
+
+# with AUDIT_BLIND: the end of the auditor's first message, and its second one
+BLIND_NOTE = """
+
+You will see what is in the engineer's files in the next message:
+{paths}
+Do not open them yet. First form your own view from the project's documents, so that theirs does not steer yours. \
+Find the governing value of every input that the result depends on (search for what changed it: addenda, revisions, \
+e-mails, comments), what is in scope and what is not, and every limit that applies. Then work out the results that \
+the conclusion rests on. Answer without calling a tool: the governing values with their sources, the limits, and your \
+results."""
+
+COMPARE_NOTE = """
+
+Now compare all of this with your own values and results, and check it against the task as your instructions say. \
+Where the two differ, find out who is right before you report a defect. Report the defects only, not your own \
+results."""
 
 NO_DEFECTS = re.compile(r"\W*no (?:further |remaining |other )?defects\b", re.I)
 
@@ -2469,6 +2490,32 @@ changed "$(pwd)" /app /filesystem /workdir /workspace /data /output
       parts.append(f'<file path="{path}">\n{text}\n</file>')
     audit = AUDIT_TURNS > 0 and DOC_TOOLS
     code = audit and AUDIT_BASH and await self.guarded(files, True)
+    task = f"Task statement:\n<task>\n{self.session.instruction}\n</task>"
+    work = (
+        "\n\nFiles produced:\n"
+        + ("\n".join(parts) or "(none)")
+        + (
+            "\n\nThe engineer's calls that may have changed something in the"
+            " task's own applications:\n"
+            + (clip("\n".join(self.app_calls), 12_000) or "(none)")
+            if self.mcp
+            else ""
+        )
+        + f"\n\nThe engineer's summary:\n{summary}"
+    )
+    record = (
+        "\n\nProject files:\n"
+        + "\n".join(p for _, p in self.inventory[:300])
+        + (
+            "\n\nWhat the applications held at the start:\n"
+            + "\n".join(self.app_heads)
+            if self.app_heads
+            else ""
+        )
+        if audit
+        else ""
+    )
+    blind = audit and AUDIT_BLIND and not earlier
     messages = [
         {
             "role": "system",
@@ -2483,29 +2530,11 @@ changed "$(pwd)" /app /filesystem /workdir /workspace /data /output
         {
             "role": "user",
             "content": (
-                f"Task statement:\n<task>\n{self.session.instruction}\n</task>"
-                "\n\nFiles produced:\n"
-                + ("\n".join(parts) or "(none)")
-                + (
-                    "\n\nThe engineer's calls that may have changed something in"
-                    " the task's own applications:\n"
-                    + (clip("\n".join(self.app_calls), 12_000) or "(none)")
-                    if self.mcp
-                    else ""
-                )
-                + f"\n\nThe engineer's summary:\n{summary}"
-                + (
-                    "\n\nProject files:\n"
-                    + "\n".join(p for _, p in self.inventory[:300])
-                    + (
-                        "\n\nWhat the applications held at the start:\n"
-                        + "\n".join(self.app_heads)
-                        if self.app_heads
-                        else ""
-                    )
-                    if audit
-                    else ""
-                )
+                task + record + BLIND_NOTE.format(paths="\n".join(files[:100]))
+                if blind
+                else task
+                + work
+                + record
                 + (BACKCHECK_NOTE.format(findings=earlier) if earlier else "")
             ),
         },
@@ -2513,7 +2542,9 @@ changed "$(pwd)" /app /filesystem /workdir /workspace /data /output
     if audit:
       turns = max(3, AUDIT_TURNS // 2) if earlier else AUDIT_TURNS
       try:
-        said = await self.audit(messages, code, turns)
+        said = await self.audit(
+            messages, code, turns, work.strip() + COMPARE_NOTE if blind else ""
+        )
       finally:
         if code:
           await self.guarded(files, False)
@@ -2614,6 +2645,7 @@ changed "$(pwd)" /app /filesystem /workdir /workspace /data /output
       messages: list[dict[str, Any]],
       code: bool = False,
       turns: int = AUDIT_TURNS,
+      then: str = "",
   ) -> str:
     """Runs the reviewer as a short conversation with tools of its own.
 
@@ -2623,6 +2655,8 @@ changed "$(pwd)" /app /filesystem /workdir /workspace /data /output
       messages: Its system prompt and first message.
       code: Whether it may run code.
       turns: How often it may use its tools.
+      then: A second message, sent once it has answered the first. The first
+        gets at most 60% of the turns.
 
     Returns:
       Its findings, or "" if it did not get to an answer.
@@ -2641,11 +2675,17 @@ changed "$(pwd)" /app /filesystem /workdir /workspace /data /output
       left = self.session.time_left()
       if left is not None and left < reserve + 30:
         break
-      last = turn == turns or seen > AUDIT_CHARS
+      own = bool(then)  # its own results are asked for, not yet the findings
+      last = turn == turns or seen > AUDIT_CHARS or (
+          own and (turn >= 0.6 * turns or seen > 0.6 * AUDIT_CHARS)
+      )
       if last:
         messages.append({
             "role": "user",
-            "content": "Answer now with your findings (no tool call).",
+            "content": (
+                f"Answer now with your {'results so far' if own else 'findings'}"
+                " (no tool call)."
+            ),
         })
       try:
         reply = await self.ask(
@@ -2666,10 +2706,23 @@ changed "$(pwd)" /app /filesystem /workdir /workspace /data /output
             m["content"] = clip(m["content"], 2 * UNREAD_KEEP)
           turn = turns
           continue
+        if own:  # go on without results of its own
+          messages[2:] = [{"role": "user", "content": then}]
+          then = ""
+          continue
         break
       await self.report(reply)
       if not (last or reply.calls or visible(reply.text)):
         turn = turns  # its output went to hidden reasoning: ask again
+        continue
+      if own and (last or not reply.calls):
+        await self.session.log(f"audit: own results after {turn + 1} turn(s)")
+        messages += [
+            {"role": "assistant", "content": visible(reply.text) or "(none)"},
+            {"role": "user", "content": then},
+        ]
+        then = ""
+        turn = min(turn + 1, turns)  # there is always one more answer
         continue
       if last or not reply.calls:
         await self.session.log(f"audit: {turn + 1} turn(s)")

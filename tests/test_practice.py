@@ -85,9 +85,16 @@ class Idle(http.server.BaseHTTPRequestHandler):
     self.send_header("Content-Type", "text/event-stream")
     self.end_headers()
     if "checking engineer" in asked["messages"][0]["content"]:
-      text = json.dumps(asked["messages"][1])
-      assert "VR-15E is not accepted" in text and "mail_reply_to_email" in text, text
-      answer = {"text": "1. The e-mail leaves out the crane day, 10 February 2027."}
+      # with AUDIT_BLIND it sees the work only after giving results of its own
+      first, last = (json.dumps(asked["messages"][n]) for n in (1, -1))
+      blind = "You will see what is in the engineer's files" in first
+      assert blind != ("VR-15E is not accepted" in first), first
+      if blind and len(asked["messages"]) == 2:
+        assert "/app/output/RTU-3_review.xlsx" in first, first
+        answer = {"text": "Breaker 50 A, crane day 10 February 2027."}
+      else:
+        assert "VR-15E is not accepted" in last and "mail_reply_to_email" in last, last
+        answer = {"text": "1. The e-mail leaves out the crane day, 10 February 2027."}
     elif len(asked["messages"]) == 2:
       answer = {"tool_calls": [("bash", {
           "command": "echo '{\"rooms\": {}}' > /app/output/egress.json"})]}
@@ -130,9 +137,11 @@ def test_an_audit():
         f"http://127.0.0.1:{model.server_port}/v1", "the-key")
     server, address = recorder.serve()
     lines = [run_audits.audit(recorder, address, out, "rooftop_unit", planted, "some/model",
-                              "full", 1, 3600) for planted in ("crane", "weight", "")]
+                              config, 1, 3600)
+             for planted, config in (("crane", "full"), ("weight", "full"), ("", "full"),
+                                     ("crane", "AUDIT_BLIND=1"))]
     assert [(r["audited"], r["found"], r["findings"]) for r in lines] == [
-        (True, True, 1), (True, False, 1), (True, False, 1)], lines
+        (True, True, 1), (True, False, 1), (True, False, 1), (True, True, 1)], lines
     assert "| some/model | full | 1 of 2 | 1 in 1 audits |" in run_audits.table(lines)
     server.shutdown()
   model.shutdown()

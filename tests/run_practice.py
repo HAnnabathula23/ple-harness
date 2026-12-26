@@ -42,7 +42,8 @@ BASE = "ENG_PROMPT=0,PROBE=0,DOC_TOOLS=0,VERIFY_ROUNDS=0,REVIEWER=0,FILE_CHECKS=
 CONFIGS = {
     "full": "", "base": BASE, "no-review": "REVIEWER=0", "no-sweep": "SWEEP=0",
     "no-checks": "FILE_CHECKS=0", "no-survey": "APP_SURVEY=0",
-    "no-verify": "VERIFY_ROUNDS=0,REVIEWER=0,FILE_CHECKS=0", "no-draft": "DRAFT_AT=0"}
+    "no-verify": "VERIFY_ROUNDS=0,REVIEWER=0,FILE_CHECKS=0", "no-draft": "DRAFT_AT=0",
+    "blind": "AUDIT_BLIND=1"}
 # the hosted models take less context than the one of Stage 2
 LIMITS = "COMPACT_AT_TOKENS=110000,MAX_OUTPUT_TOKENS=16000"
 
