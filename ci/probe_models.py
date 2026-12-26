@@ -29,12 +29,13 @@ ASK = ("What is the allowable bearing pressure? It stands in /app/notes.txt."
        " for a 1250 kN column load with it.")
 
 
-def picture() -> str:
-  image = Image.new("RGB", (320, 200), "white")
-  image.paste((200, 30, 30), (40, 40, 160, 160))
+def picture(kind: str, scale: int) -> str:
+  image = Image.new("RGB", (320 * scale, 200 * scale), "white")
+  image.paste((200, 30, 30), (40 * scale, 40 * scale, 160 * scale, 160 * scale))
   out = io.BytesIO()
-  image.save(out, "PNG")
-  return "data:image/png;base64," + base64.b64encode(out.getvalue()).decode()
+  image.save(out, kind)
+  data = base64.b64encode(out.getvalue()).decode()
+  return f"data:image/{kind.lower()};base64,{data}"
 
 
 def ask(client, model, messages, **extra):
@@ -86,13 +87,15 @@ def probe(model: str) -> dict:
   except Exception as exc:  # pylint: disable=broad-exception-caught
     out["error"] = f"{type(exc).__name__}: {exc}"[:220]
     return out
-  try:
-    text, *_ = ask(client, model, [{"role": "user", "content": [
-        {"type": "text", "text": "What colour is the square? One word."},
-        {"type": "image_url", "image_url": {"url": picture()}}]}])
-    out["sees"] = "red" in text.lower()
-  except Exception as exc:  # pylint: disable=broad-exception-caught
-    out["sees"] = f"{type(exc).__name__}"
+  for kind, scale in (("PNG", 1), ("PNG", 4), ("JPEG", 4)):
+    try:
+      text, *_ = ask(client, model, [{"role": "user", "content": [
+          {"type": "text", "text": "What colour is the square? One word."},
+          {"type": "image_url", "image_url": {"url": picture(kind, scale)}}]}])
+      out["sees"] = f"{'red' in text.lower()} ({kind}, {320 * scale} pixels wide)"
+      break
+    except Exception as exc:  # pylint: disable=broad-exception-caught
+      out["sees"] = f"{type(exc).__name__}: {exc}"[:200]
   return out
 
 
