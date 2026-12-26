@@ -435,18 +435,15 @@ def _png_data_url(image: Any) -> str:
   return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
 
 
-def _crop(image: Any, crop: Any) -> Any:
-  """Crops `image` to `crop` = [x0, y0, x1, y1] as fractions of its size."""
-  if not crop:
-    return image
+def _window(crop: Any) -> tuple[float, float, float, float]:
+  """Reads [x0, y0, x1, y1], fractions of a page; anything else is all of it."""
   try:
     x0, y0, x1, y1 = (min(1.0, max(0.0, float(v))) for v in crop)
   except (TypeError, ValueError):
-    return image
-  if x1 <= x0 or y1 <= y0:
-    return image
-  w, h = image.size
-  return image.crop((int(x0 * w), int(y0 * h), int(x1 * w), int(y1 * h)))
+    return 0.0, 0.0, 1.0, 1.0
+  if min(x1 - x0, y1 - y0) < 0.005:
+    return 0.0, 0.0, 1.0, 1.0
+  return x0, y0, x1, y1
 
 
 def render(
@@ -470,6 +467,7 @@ def render(
   """
   from PIL import Image  # pylint: disable=g-import-not-at-top
 
+  x0, y0, x1, y1 = _window(crop)
   if data[:5] == b"%PDF-" or ext(name) == ".pdf":
     import pypdfium2 as pdfium  # pylint: disable=g-import-not-at-top
 
@@ -481,20 +479,13 @@ def render(
       for i in chosen:
         page = pdf[i]
         w, h = page.get_size()
-        frac = 1.0
-        if crop:
-          try:
-            frac = max(
-                0.05,
-                max(float(crop[2]) - float(crop[0]),
-                    float(crop[3]) - float(crop[1])),
-            )
-          except (TypeError, ValueError, IndexError):
-            frac = 1.0
-        # render so that the kept region's longest side is about MAX_SIDE px
-        scale = min(8.0, MAX_SIDE / (max(w, h) * frac))
-        image = page.render(scale=scale).to_pil()
-        urls.append(_png_data_url(_crop(image, crop)))
+        # only the kept region, with its longest side at about MAX_SIDE px: the
+        # whole of a large sheet at that scale could take gigabytes
+        image = page.render(
+            scale=min(8.0, MAX_SIDE / max((x1 - x0) * w, (y1 - y0) * h)),
+            crop=(x0 * w, (1 - y1) * h, (1 - x1) * w, y0 * h),
+        ).to_pil()
+        urls.append(_png_data_url(image))
       note = (
           f"rendered page(s) {', '.join(str(i + 1) for i in chosen)} of"
           f" {count}" + (f", cropped to {list(crop)}" if crop else "")
@@ -503,9 +494,10 @@ def render(
     finally:
       pdf.close()
   image = Image.open(io.BytesIO(data))
-  image.load()
-  return [_png_data_url(_crop(image, crop))], (
-      f"image {image.size[0]}x{image.size[1]}"
+  w, h = image.size
+  part = image.crop((int(x0 * w), int(y0 * h), int(x1 * w), int(y1 * h)))
+  return [_png_data_url(part)], (
+      f"image {w}x{h}"
       + (f", cropped to {list(crop)}" if crop else "")
   )
 

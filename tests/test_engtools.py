@@ -130,6 +130,47 @@ def test_pages_parse():
   assert engtools.parse_pages("99", 10, 5) == []
 
 
+def test_zoom():
+  """A zoomed part is what the whole page shows there, also when rotated."""
+  import base64
+
+  from PIL import Image
+  from PIL import ImageChops
+  from PIL import ImageStat
+  import pypdfium2 as pdfium
+  from reportlab.pdfgen import canvas
+
+  def picture(urls):
+    data = base64.b64decode(urls[0].partition(",")[2])
+    return Image.open(io.BytesIO(data)).convert("L")
+
+  out = io.BytesIO()
+  c = canvas.Canvas(out, pagesize=(1000, 600))
+  for n in range(10):
+    c.setFont("Helvetica", 30)
+    c.drawString(n * 100 + 5, n * 60 + 10, f"B{n}")
+    c.rect(n * 100, 600 - n * 60 - 40, 60 + 3 * n, 30, fill=n % 2)
+  c.save()
+  box = [0.5, 0.1, 0.9, 0.6]
+  for turn in (0, 90, 180, 270):
+    pdf = pdfium.PdfDocument(out.getvalue())
+    pdf[0].set_rotation(turn)
+    turned = io.BytesIO()
+    pdf.save(turned)
+    whole = picture(engtools.render("a.pdf", turned.getvalue())[0])
+    part = picture(engtools.render("a.pdf", turned.getvalue(), "1", box)[0])
+    w, h = whole.size
+    assert (w > h) == (turn % 180 == 0)
+    same = whole.crop([int(v * s) for v, s in zip(box, (w, h, w, h))])
+    assert max(part.size) in (engtools.MAX_SIDE, engtools.MAX_SIDE - 1)
+    off = ImageChops.difference(part.resize(same.size), same)
+    assert ImageStat.Stat(off).mean[0] < 4, (turn, ImageStat.Stat(off).mean)
+  # a window with no size, or no window at all, is the whole page
+  for bad in ([0.5, 0.5, 0.5, 0.9], "0,0,1,1", [1]):
+    assert picture(engtools.render("a.pdf", out.getvalue(), "1", bad)[0]).size[
+        0] == engtools.MAX_SIDE
+
+
 def test_text_encodings():
   text = "90\u00b0 \u00b15"
   for data in (text.encode(), text.encode("utf-8-sig"), text.encode("cp1252"),

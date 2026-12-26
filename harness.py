@@ -355,8 +355,7 @@ OVERVIEW = """
 {overview}
 </workspace_overview>"""
 
-VERIFY_PROMPT = """Before you finish, check your work as the engineer who has to sign it would (check {n} of \
-{total}).
+VERIFY_PROMPT = """Before you finish, check your work as the engineer who has to sign it would.
 
 The harness looked at the paths the task names (size in bytes, and whether the file changed during this task):
 {paths}
@@ -2024,8 +2023,6 @@ changed "$(pwd)" /app /filesystem /workdir /workspace /data /output
     if len(files) > 120:
       changed += f"\n... and {len(files) - 120} more"
     return VERIFY_PROMPT.format(
-        n=self.verified,
-        total=VERIFY_ROUNDS,
         paths=named,
         changed=changed,
         checks=found + (ABSENT_NOTE.format(names=absent) if absent else ""),
