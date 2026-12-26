@@ -1,5 +1,6 @@
 """Round-trip tests for engtools (run: python -m pytest tests or python tests/test_engtools.py)."""
 
+import base64
 import io
 import os
 import re
@@ -127,6 +128,182 @@ def test_pdf_tables():
   text = engtools.index_text("a.pdf", schedule(), 100)
   assert "--- page 1 again ---" in text and "Head\n61\n63" in text, text
   assert "again" not in engtools.index_text("a.pdf", one_page("Nothing to see"), 100)
+
+
+def ruled(turned: bool = False) -> bytes:
+  """A table with lines: cells over two columns or rows, narrow and empty ones."""
+  from reportlab.lib import pagesizes, styles
+  from reportlab.platypus import Paragraph, SimpleDocTemplate, Table
+  small = styles.ParagraphStyle("s", fontName="Helvetica", fontSize=9, leading=11)
+  p = lambda text: Paragraph(text, small)  # noqa: E731
+  rows = [
+      [p("Point"), p("Loads"), "", p("Remarks")],
+      ["", p("Dead"), p("Live"), ""],
+      [p("BM-204"), "12.5", "", p("Fixed at the east end of the platform, 1.25 m below the rail")],
+      [p("BM-205"), "", "7.5", p("Applies to columns with q<sub>max</sub> of 150 kPa<super>3</super>")],
+      [p("Maintenance"), "3", "4", p("first<br/>second")],
+      [p("Total of all"), "", "", ""],
+  ]
+  buf = io.BytesIO()
+  size = (500, 500)
+  doc = SimpleDocTemplate(buf, pagesize=pagesizes.landscape(size) if turned else size)
+  table = Table(rows, colWidths=[36, 50, 50, 130], style=[
+      ("GRID", (0, 0), (-1, -1), 0.5, "black"), ("SPAN", (0, 0), (0, 1)),
+      ("SPAN", (1, 0), (2, 0)), ("SPAN", (3, 0), (3, 1)), ("SPAN", (1, 5), (3, 5)),
+      ("FONTSIZE", (0, 0), (-1, -1), 9)])
+  doc.build([p("Before the table."), table, p("After the table. BM-20 is not BM-2.")])
+  return buf.getvalue()
+
+
+def test_pdf_tables_with_lines():
+  text = engtools.to_text("a.pdf", ruled())
+  assert text.split("--- page 1 ---\n")[1] == """\
+Before the table.
+[table; \u2190 and \u2191: the cell to the left or above goes on]
+| Point | Loads | \u2190 | Remarks |
+| \u2191 | Dead | Live | \u2191 |
+| BM-204 | 12.5 |  | Fixed at the east end of the platform, 1.25 m below the rail |
+| BM-205 |  | 7.5 | Applies to columns with q_max of 150 kPa^3 |
+| Maintenance | 3 | 4 | first<br>second |
+| Total of all |  |  |  |
+After the table. BM-20 is not BM-2.""", text
+  # a frame around the page and lines that part no columns make no table
+  from reportlab.pdfgen import canvas
+  buf = io.BytesIO()
+  c = canvas.Canvas(buf)
+  c.rect(20, 20, 550, 800)
+  for n in range(6):
+    c.line(60, 700 - 20 * n, 500, 700 - 20 * n)
+    for x, cell in ((70, f"P-{n}"), (200, "" if n % 2 else "450"), (300, "61"), (400, "kPa")):
+      c.drawString(x, 685 - 20 * n, cell)
+  c.line(60, 580, 60, 700)
+  c.line(500, 580, 500, 700)
+  c.save()
+  text = engtools.to_text("a.pdf", buf.getvalue())
+  assert "[table; its columns stand as on the page]" in text and "|" not in text, text
+
+
+def test_a_filled_in_form():
+  from PIL import Image
+  from reportlab.pdfgen import canvas
+
+  def made(value: str) -> bytes:
+    buf = io.BytesIO()
+    c = canvas.Canvas(buf, pagesize=(500, 500))
+    form = c.acroForm
+    c.setFont("Helvetica", 10)
+    c.drawString(60, 450, "Pump test record")
+    c.grid([60, 180, 400], [340, 360, 380, 400])
+    for n, label in enumerate(("Rated flow", "Rated head", "Tested by")):
+      c.drawString(64, 386 - 20 * n, label)
+      form.textfield(name=f"f{n}", x=182, y=382 - 20 * n, width=200, height=16,
+                     value=("450 L/s", value, "")[n], fontSize=9, borderWidth=0)
+    c.drawString(60, 300, "Date of test:")
+    c.drawString(300, 300, "(day, month, year)")
+    form.textfield(name="when", x=130, y=296, width=100, height=14, value="3 May 2027", fontSize=9)
+    c.drawString(60, 270, "Remarks")
+    form.textfield(name="note", x=60, y=200, width=300, height=60, value="seal leaks at start", fontSize=9)
+    for x, label, on in ((60, "Accepted", False), (140, "Rejected", True)):
+      form.checkbox(name=label, checked=on, x=x, y=170, size=12)
+      c.drawString(x + 16, 172, label)
+    c.drawString(60, 140, "Distribution: site office")
+    c.save()
+    return buf.getvalue()
+
+  text = engtools.to_text("a.pdf", made("61.5 m"))
+  assert text.split("--- page 1 ---\n")[1] == """\
+Pump test record
+[table]
+| Rated flow | 450 L/s |
+| Rated head | 61.5 m |
+| Tested by |  |
+Date of test: 3 May 2027 (day, month, year)
+Remarks seal leaks at start
+[ ] Accepted [x] Rejected
+Distribution: site office
+[a form: 4 of 5 fields on this page are filled in, see above; empty: f2]""", text
+  # and its picture shows what the fields hold
+  pictures = [
+      Image.open(io.BytesIO(base64.b64decode(
+          engtools.render("a.pdf", made(value))[0][0].split(",")[1]))).convert("L")
+      for value in ("61.5 m", "18.0 m")]
+  assert pictures[0].size == pictures[1].size
+  assert pictures[0].tobytes() != pictures[1].tobytes()
+
+
+def test_what_was_added_to_a_pdf_later():
+  from reportlab.pdfgen import canvas
+  buf = io.BytesIO()
+  c = canvas.Canvas(buf, pagesize=(500, 500))
+  c.setFont("Helvetica", 10)
+  c.drawString(60, 400, "Date of test:")
+  c.drawString(160, 400, "by the maker")
+  c.drawString(60, 386, "The pump runs at a head of")
+  c.drawString(60, 372, "when both valves are open.")
+  c.drawString(60, 350, "Notes")
+  c.drawString(60, 322, "2. Grease the bearings.")
+  c.drawString(60, 308, "3. Check the seal")
+  c.drawString(60, 280, "each month.")
+  c.drawString(60, 250, "The flow is")
+  c.drawString(60, 236, "in litres per second.")
+  for y, label in ((200, "Inspector:"), (186, "Witness:"), (172, "Remarks:")):
+    c.drawString(60, y, label)
+  c.setFillColorRGB(1, 1, 1)
+  for y in (290, 332, 344):  # white, where the new text comes: no table
+    c.rect(58, y, 70, 12, stroke=0, fill=1)
+    c.rect(128, y, 100, 12, stroke=0, fill=1)
+  c.setFillColorRGB(0, 0, 0)
+  c.drawString(121, 400, "3 May")
+  c.drawString(184, 386, "61.5 m, measured,")
+  c.drawString(60, 336, "1. Drain the casing first.")
+  c.drawString(60, 294, "and the coupling")
+  c.drawString(60, 420, "TEST RECORD")
+  for y, value in ((200, "R. Adeyemi"), (186, "J. Moreau"), (172, "none")):
+    c.drawString(118, y, value)
+  c.save()
+  text = engtools.to_text("a.pdf", buf.getvalue())
+  assert text.split("--- page 1 ---\n")[1] == """\
+TEST RECORD
+Date of test: 3 May by the maker
+The pump runs at a head of 61.5 m, measured,
+when both valves are open.
+Notes
+1. Drain the casing first.
+2. Grease the bearings.
+3. Check the seal
+and the coupling
+each month.
+The flow is
+in litres per second.
+Inspector: R. Adeyemi
+Witness: J. Moreau
+Remarks: none""", text
+
+
+def test_words_that_a_cell_broke():
+  mark = engtools.pdfgrid.BROKEN
+  for broken, whole in [
+      (f"BM-20{mark}4", "BM-204"), (f"Founda{mark}tion", "Foundation"),
+      (f"Prelimi{mark}nary Cable{mark}Sched{mark}ule", "Preliminary Cable Schedule"),
+      (f"08/03/202{mark}7", "08/03/2027"), (f"6,318,4{mark}02.75", "6,318,402.75"),
+      (f"12{mark}15", "12 15"), (f"150{mark}kPa", "150 kPa"), (f"W14{mark}x90", "W14x90"), (f"Phase{mark}3", "Phase 3"), (f"with{mark}galvanised", "with galvanised"),
+      (f"valve{mark}chambers; valve and chambers", "valve chambers; valve and chambers"),
+  ]:
+    assert engtools._unbroken(broken) == whole, engtools._unbroken(broken)
+
+
+def test_formulas():
+  from reportlab.lib import styles
+  from reportlab.platypus import Paragraph, SimpleDocTemplate
+  style = styles.ParagraphStyle("s", fontName="Helvetica", fontSize=10.5, leading=14)
+  buf = io.BytesIO()
+  SimpleDocTemplate(buf).build([Paragraph(t, style) for t in (
+      "d = y<sub>max</sub> \u2013 y<sub>b</sub> = 84.0 \u2013 21.5 = 62.5 mm, and C<sub>1</sub> = 0.35",
+      "A<sub>2</sub> = 0.31 at 10<super>-6</super> m/s; the 1<super>st</super> of 3 m<super>2</super>.",
+  )])
+  text = engtools.to_text("a.pdf", buf.getvalue())
+  assert "d = y_max \u2013 y_b = 84.0 \u2013 21.5 = 62.5 mm, and C_1 = 0.35" in text, text
+  assert "A_2 = 0.31 at 10^-6 m/s; the 1st of 3 m^2." in text, text
 
 
 def test_prose_in_two_columns():

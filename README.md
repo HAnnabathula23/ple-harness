@@ -63,7 +63,9 @@ The next four (commit `2b4d9d9`, 5.3 hours each, same tasks and model) scored 0 
 | `engtools.py` | Document conversion, page rendering and Office writers (pypdfium2, python-docx, openpyxl, python-pptx, Pillow) |
 | `apps.py` | Picks the tools that list and read what a task's applications hold, and turns their answers into text |
 | `officetext.py` | What those libraries leave out: tracked changes, comments, clause numbers, equations and text boxes in Word files; comments, hidden and struck-out cells in workbooks; markups in PDFs; comments, charts and grouped shapes in slides |
-| `pdflayout.py` | PDF tables with their columns in place, and superscripts ("10^-6"), from the position of each character |
+| `pdflayout.py` | A PDF page's text from the position of each character: tables with their columns in place, "10^-6" and "z_b" |
+| `pdfgrid.py` | PDF tables that are drawn with lines, cell by cell: empty and merged cells, words that a narrow cell broke |
+| `pdforder.py` | Puts what was added to a PDF later, and what a form's fields hold, into the line where it stands |
 | `cadtools.py` | Tables made of DXF drawings (ezdxf), IFC models (ifcopenshell) and FreeCAD files |
 | `reader.py` | Runs the document libraries in a process of their own, so a damaged or enormous file costs one tool call and not the task |
 | `taskbridge.py` | The kit's serve-protocol implementation (unchanged) |

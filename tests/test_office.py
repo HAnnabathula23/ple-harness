@@ -369,7 +369,9 @@ def test_pdf_markups():
       '[markup, highlight, on "is 20.5 mm"]', "[markup, text: See RFI 14 before ordering]",
       "[1 drawn markup(s) without text on this page: look at it with view_pages]"], first
   second = text[text.index("--- page 2 ---") : text.index("--- page 3 ---")]
-  assert second[-1] == "[form field Inspector: R. Adeyemi]", second
+  assert second[-2:] == [
+      "[form field Inspector: R. Adeyemi]",
+      "[a form: 1 of 2 fields on this page are filled in, see above; empty: Empty]"], second
   assert text[1:4] == ["[bookmarks]", "Chapter 1, page 1", "Chapter 42, page 42"], text[:5]
   assert "[bookmarks]" not in lines(data, "a.pdf", pages="1-2")
   index = checks.DocIndex()
@@ -404,8 +406,7 @@ def test_pdf_stamps():
   # also where the page's own text then stands in another order
   pdf = pdfium.PdfDocument(data)
   read = engtools.officetext.pdf_drawn
-  assert read(pdf, 0, "Rev B\r\nFOOTING SCHEDULE, Rev B",
-              ["[form field Inspector: R. Adeyemi]"]) == [drawn]
+  assert read(pdf, 0, "Rev B\r\nFOOTING SCHEDULE, Rev B", [], ["R. Adeyemi"]) == [drawn]
   known = ["FOOTING SCHEDULE, Rev B, R. Adeyemi"]
   assert not read(pdfium.PdfDocument(out.getvalue()), 0, "", known)
 

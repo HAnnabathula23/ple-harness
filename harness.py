@@ -953,6 +953,8 @@ DOC_TOOL_DEFS = [
         " attachments, or any text file. It also shows what python-docx,"
         " openpyxl and pdftotext leave out: tracked changes, comments, PDF"
         " markups, clause numbers, struck-out text, and hidden rows and sheets."
+        " A PDF's tables come row by row (| a | b |), its scripts as z_b and"
+        " 10^-6."
         " A DXF drawing comes"
         " as tables by layer: texts, dimensions, blocks, closed outlines with"
         " their areas, lines and circles. An IFC model comes as tables by"

@@ -47,6 +47,7 @@ from typing import Any, Iterator
 
 import cadtools
 import officetext
+import pdfgrid
 import pdflayout
 
 TEXT_EXT = {
@@ -115,9 +116,7 @@ def pdf_text(data: bytes, pages: Any = None, again: bool = False) -> str:
     again: Whether a page of which `pdflayout` made something else than pdfium
       follows once more as pdfium gives it ("--- page 3 again ---"), for a search.
   """
-  import pypdfium2 as pdfium  # pylint: disable=g-import-not-at-top
-
-  pdf = pdfium.PdfDocument(data)
+  pdf = _opened(data)
   try:
     count = len(pdf)
     chosen = parse_pages(pages, count, 40)
@@ -147,11 +146,16 @@ def pdf_text(data: bytes, pages: Any = None, again: bool = False) -> str:
             f"--- page {i + 1} ---\n(this page could not be read:"
             f" {type(exc).__name__}: {str(exc)[:100]})")
         continue
-      plain = text
+      plain, fields = text, []
       try:
-        text = pdflayout.page_text(textpage, plain)
+        fields = officetext.pdf_fields(pdf, page)
       except Exception:  # pylint: disable=broad-exception-caught
-        pass  # better its plain text than none
+        pass  # then they are in the list of stamps
+      try:
+        text = pdflayout.page_text(textpage, plain, fields)
+      except Exception:  # pylint: disable=broad-exception-caught
+        # better its plain text than none
+        text = "\n".join([plain, *(pdflayout.listed(f) for f in fields if f.text)])
       text = _tidy(text)
       if len(text) < 80:
         sparse += 1
@@ -161,11 +165,18 @@ def pdf_text(data: bytes, pages: Any = None, again: bool = False) -> str:
         parts.append(
             "[this page's text is not reliable: a font of it does not say which"
             " letters it has; look at the page with view_pages]")
-      told = []
+      to_fill = [f for f in fields if f.kind == "text"]
+      if to_fill:
+        empty = [f.name or "(no name)" for f in to_fill if not f.text]
+        parts.append(
+            f"[a form: {len(to_fill) - len(empty)} of {len(to_fill)} fields on this"
+            " page are filled in, see above"
+            + (f"; empty: {', '.join(empty)[:300]}" if empty else "") + "]")
       try:
         told = officetext.pdf_markups(page, textpage)
         parts += told
-        parts += officetext.pdf_drawn(pdf, i, plain, told)
+        parts += officetext.pdf_drawn(
+            pdf, i, plain, told, [f.text for f in fields if f.kind == "text"])
       except Exception as exc:  # pylint: disable=broad-exception-caught
         parts.append(f"[markups not read: {type(exc).__name__}]")
       if again and text != _tidy(plain):
@@ -182,9 +193,21 @@ def pdf_text(data: bytes, pages: Any = None, again: bool = False) -> str:
           f"[pages not shown: ask for them with pages=, e.g. pages='"
           f"{chosen[-1] + 2 if chosen else 1}-{count}']"
       )
-    return _mended("\n".join(parts))
+    return _mended(_unbroken("\n".join(parts)))
   finally:
     pdf.close()
+
+
+def _opened(data: bytes) -> Any:
+  """A PDF, of pypdfium2; its form fields are in its pictures, too."""
+  import pypdfium2 as pdfium  # pylint: disable=g-import-not-at-top
+
+  pdf = pdfium.PdfDocument(data)
+  try:
+    pdf.init_forms()
+  except Exception:  # pylint: disable=broad-exception-caught
+    pass
+  return pdf
 
 
 def _tidy(text: str) -> str:
@@ -229,6 +252,54 @@ def _mended(text: str) -> str:
   for _ in range(3):  # a long word may be split more than once
     text = re.sub(r"(\w+(?:-\w+)*)\ufffe(\w+(?:-\w+)*)", joined, text)
   return text.replace("\ufffe", "-")
+
+
+# words that begin a line of a narrow cell rather than end a broken word
+LITTLE = set(
+    "a an and are as at be by for from if in is it no not of off on or per"
+    " see than that the to up via was with".split())
+
+
+# a number or a date that is all there
+WHOLE = re.compile(
+    r"(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|\d{1,2}/\d{1,2}/\d{4}|\d{4}-\d\d-\d\d")
+
+
+def _unbroken(text: str) -> str:
+  """Joins the words that a narrow cell of a table broke without a hyphen.
+
+  "Founda" and "tion" are one; "Cable" and "Trench" are two, though the
+  column was as full. Two numbers are never made one.
+  """
+  mark = pdfgrid.BROKEN
+  if mark not in text:
+    return text
+  word = r"\w+(?:[-.,/]\w+)*"
+  around = re.sub(rf"(?:{word})?{mark}(?:(?:{word})?{mark})*(?:{word})?", " ", text)
+  known = collections.Counter(re.findall(word, around.lower()))
+
+  def joined(m: re.Match[str]) -> str:
+    left, right = m[1], m[2]
+    one, two = known[left.lower()], known[right.lower()]
+    if known[(left + right).lower()] or (
+        WHOLE.fullmatch(left + right) and not WHOLE.fullmatch(left)
+    ):
+      return left + right
+    if (
+        left[-1].islower() and not right[0].islower()
+        or left[-1].isdigit() and re.match(r"[a-wyz]|x\D", right)
+        or not re.search(r"[^\W\d_]", left + right)
+        or {left.lower(), right.lower()} & LITTLE
+        or two and (one or len(right) > 3)
+    ):
+      return f"{left} {right}"
+    return left + right
+
+  while mark in text:
+    text, count = re.subn(rf"({word}){mark}({word})", joined, text)
+    if not count:
+      break
+  return text.replace(mark, " ")
 
 
 def _pdf_contents(pdf: Any) -> list[str]:
@@ -752,9 +823,7 @@ def render(
 
   x0, y0, x1, y1 = _window(crop)
   if data[:5] == b"%PDF-" or ext(name) == ".pdf":
-    import pypdfium2 as pdfium  # pylint: disable=g-import-not-at-top
-
-    pdf = pdfium.PdfDocument(data)
+    pdf = _opened(data)
     try:
       count = len(pdf)
       chosen = parse_pages(pages or "1", count, 1)[:max_images]

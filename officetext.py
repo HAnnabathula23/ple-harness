@@ -23,7 +23,8 @@ from the files' own XML:
 
 - `docx_text`: a whole Word file.
 - `sheet_extras`: per worksheet, what stands beside its values.
-- `pdf_markups`: a page's annotations and filled-in form fields.
+- `pdf_markups`: a page's annotations.
+- `pdf_fields`: what a page's form fields hold, and where they stand.
 - `pictures`: the pictures inside an Office file, for `engtools.render`.
 """
 
@@ -34,7 +35,7 @@ import io
 import posixpath
 import re
 import zipfile
-from typing import Any, Iterator
+from typing import Any, Iterator, NamedTuple
 
 W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 M = "{http://schemas.openxmlformats.org/officeDocument/2006/math}"
@@ -847,7 +848,81 @@ OVER_TEXT = (9, 10, 11, 12, 28)
 NOT_DRAWN = (1, 2, 9, 10, 11, 12, 16)
 
 
-def pdf_drawn(pdf: Any, number: int, plain: str, told: list[str]) -> list[str]:
+class Field(NamedTuple):
+  """A field of a form."""
+
+  name: str
+  kind: str  # text, box (to tick) or signature
+  text: str  # what it holds
+  hidden: bool
+  left: float
+  right: float
+  low: float
+  high: float
+
+
+def pdf_fields(pdf: Any, page: Any) -> list[Field]:
+  """The form fields of a page of pypdfium2, but for its buttons.
+
+  Args:
+    pdf: The document, after its init_forms().
+    page: The page.
+  """
+  import ctypes  # pylint: disable=g-import-not-at-top
+
+  import pypdfium2.raw as c  # pylint: disable=g-import-not-at-top
+
+  if not pdf.formenv:
+    return []
+
+  def told(function: Any, annot: Any) -> str:
+    size = function(pdf.formenv.raw, annot, None, 0)
+    if size <= 2:
+      return ""
+    buffer = ctypes.create_string_buffer(size)
+    function(
+        pdf.formenv.raw, annot,
+        ctypes.cast(buffer, ctypes.POINTER(c.FPDF_WCHAR)), size)
+    text = buffer.raw[: size - 2].decode("utf-16-le", "replace")
+    return " ".join(text.replace("\x00", "").split())
+
+  out = []
+  for n in range(c.FPDFPage_GetAnnotCount(page.raw)):
+    annot = c.FPDFPage_GetAnnot(page.raw, n)
+    if not annot:
+      continue
+    try:
+      if c.FPDFAnnot_GetSubtype(annot) != FIELD:
+        continue
+      sort = c.FPDFAnnot_GetFormFieldType(pdf.formenv.raw, annot)
+      kind, text = "text", ""
+      if sort in (c.FPDF_FORMFIELD_CHECKBOX, c.FPDF_FORMFIELD_RADIOBUTTON):
+        kind = "box"
+        text = "[x]" if c.FPDFAnnot_IsChecked(pdf.formenv.raw, annot) else "[ ]"
+      elif sort == c.FPDF_FORMFIELD_SIGNATURE:
+        kind = "signature"
+        text = "[digitally signed]" if c.FPDFAnnot_HasKey(annot, b"V") else ""
+      elif sort in (c.FPDF_FORMFIELD_TEXTFIELD, c.FPDF_FORMFIELD_COMBOBOX,
+                    c.FPDF_FORMFIELD_LISTBOX):
+        text = told(c.FPDFAnnot_GetFormFieldValue, annot)
+      else:
+        continue
+      box = c.FS_RECTF()
+      if not c.FPDFAnnot_GetRect(annot, box):
+        continue
+      out.append(Field(
+          told(c.FPDFAnnot_GetFormFieldName, annot), kind, text,
+          bool(c.FPDFAnnot_GetFlags(annot) & (2 | 32)),
+          min(box.left, box.right), max(box.left, box.right),
+          min(box.bottom, box.top), max(box.bottom, box.top)))
+    finally:
+      c.FPDFPage_CloseAnnot(annot)
+  return out
+
+
+def pdf_drawn(
+    pdf: Any, number: int, plain: str, told: list[str], held: list[str] = ()
+) -> list[str]:
   """The text in a page's stamps, signature boxes and fields.
 
   It belongs to the annotations' pictures, which pdfium leaves out of the page's
@@ -859,6 +934,7 @@ def pdf_drawn(pdf: Any, number: int, plain: str, told: list[str]) -> list[str]:
     number: The page, from 0.
     plain: The page's text without it.
     told: What pdf_markups() said about the page, so that nothing comes twice.
+    held: What its form fields hold.
 
   Returns:
     One line, or none.
@@ -886,17 +962,23 @@ def pdf_drawn(pdf: Any, number: int, plain: str, told: list[str]) -> list[str]:
         rest[line] -= 1
       else:
         more.append(line)
-  known = " ".join(" ".join(told).split())
+  # where its lines end is not certain
+  known = "".join(" ".join([*told, *held]).split())
+  more = [" ".join(line.split()) for line in more]
+  for text in sorted(filter(None, held), key=len, reverse=True):
+    found = rf"(?<!\w){re.escape(text)}(?!\w)"
+    more = [re.sub(found, " ", line) for line in more]
   more = [" ".join(line.split()) for line in more]
   # a tick or a cross is one letter of a font of signs
-  more = [m for m in more if len(re.findall(r"\w", m)) > 1 and m not in known]
+  more = [m for m in more if len(re.findall(r"\w", m)) > 1
+          and "".join(m.split()) not in known]
   if not more:
     return []
   return [f"[in stamps, signature boxes or fields: {' | '.join(more)[:1500]}]"]
 
 
 def pdf_markups(page: Any, textpage: Any) -> list[str]:
-  """The markups and filled-in form fields of a page of pypdfium2.
+  """The markups of a page of pypdfium2.
 
   Args:
     page: The page.
@@ -948,11 +1030,6 @@ def pdf_markups(page: Any, textpage: Any) -> list[str]:
       continue
     try:
       kind = c.FPDFAnnot_GetSubtype(annot)
-      if kind == FIELD:
-        field, text = value(annot, b"T") or value(annot, b"TU"), value(annot, b"V")
-        if text and text != "Off":
-          out.append(f"[form field {field or '(no name)'}: {text}]")
-        continue
       if kind not in MARKUPS:
         continue
       text, who = value(annot, b"Contents"), value(annot, b"T")
