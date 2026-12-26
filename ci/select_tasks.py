@@ -2,8 +2,8 @@
 
 Usage: python ci/select_tasks.py <ple>/eval/dev_set.yaml SPEC
 
-SPEC is `all`, a grading kind (`checks`, `checks-judge`, `rubric`), or
-comma-separated task ids.
+SPEC is `all`, a grading kind (`checks`, `checks-judge`, `rubric`), or task ids
+separated by commas or spaces.
 """
 
 from __future__ import annotations
@@ -36,7 +36,7 @@ def select(path: str, spec: str) -> list[str]:
     return list(known)
   if spec in set(known.values()):
     return [t for t, kind in known.items() if kind == spec]
-  wanted = [t.strip() for t in spec.split(",") if t.strip()]
+  wanted = [t for t in re.split(r"[,\s]+", spec) if t]
   unknown = [t for t in wanted if t not in known]
   if unknown or not wanted:
     raise SystemExit(f"unknown task ids: {unknown or spec!r}")
