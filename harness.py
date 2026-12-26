@@ -381,7 +381,8 @@ edit_file{doc_tools}. The container has no internet access.{mcp}
 
 Work the way a careful engineer of record would:
 1. Scope. Read the whole task. Record in your notes every deliverable it asks for (exact path, file name, format) \
-and every question, decision, constraint and number it asks for. This list is your checklist.
+and every question, decision, constraint and number it asks for. If it says how the work is judged, add each of those \
+rules, first of all what forfeits credit. This list is your checklist.
 2. Investigate. Survey the project files before deciding anything, and read the governing documents (specifications, \
 standards, approval conditions, review comments, drawings, schedules, correspondence) that bear on each checklist \
 item. The project's own documents override general knowledge and generic code values. Watch for revisions and \
@@ -543,7 +544,8 @@ AUDITOR_SYSTEM = """You are the independent checking engineer for a project deli
 below. You see the task statement, the text of their files and their summary, and you can open and search the \
 project's documents{code}.{apps} Do not trust the summary. Work from the requirements to the files:
 1. List what the task and the governing documents require of each deliverable: contents, format, limits, the \
-objective. Search for changes (addenda, revisions, supersessions, e-mails) and use the governing value.
+objective, and the rules by which the task says it is judged. Search for changes (addenda, revisions, supersessions, \
+e-mails) and use the governing value.
 2. Check the files against that list. Recompute the numbers the conclusion rests on from the source values{own}, and \
 check that every load, factor and allowance the documents give for them was used, not just listed. Read again how the \
 documents define each result, word by word: for which case, loads and parts, and whether every step used those.{test}
@@ -785,7 +787,8 @@ mods = ("numpy scipy pandas sympy matplotlib openpyxl xlsxwriter docx pptx pypdf
         "pdfplumber fitz pypdfium2 reportlab fpdf ifcopenshell shapely trimesh networkx "
         "ezdxf cadquery FreeCAD pint CoolProp handcalcs pulp ortools cvxpy").split()
 have = [m for m in mods if importlib.util.find_spec(m)]
-print("python", sys.version.split()[0], "modules:", " ".join(have) or "(none of the usual)")
+names = " ".join(have).replace("ezdxf", "ezdxf (a drawing is written with doc.saveas(path))")
+print("python", sys.version.split()[0], "modules:", names or "(none of the usual)")
 PY
 fi
 """
