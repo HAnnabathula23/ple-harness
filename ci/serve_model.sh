@@ -12,7 +12,7 @@
 set -euo pipefail
 model=$1 dir=$2 quant=${3:-}
 : "${MODEL_API_KEY:?set MODEL_API_KEY to a random key}"
-[[ $quant =~ ^[A-Za-z0-9_-]*$ ]] || { echo "bad quant: $quant" >&2; exit 1; }
+[[ $quant =~ ^[A-Za-z0-9_.-]*$ ]] || { echo "bad quant: $quant" >&2; exit 1; }
 
 LLAMA_TAG=b13689
 # 96K tokens with an 8-bit cache take less memory than 64K at 16 bits
@@ -22,14 +22,26 @@ CONTEXT=${CONTEXT:-98304}
 # weights per token. rev pins the files, so later runs use the same weights.
 case $model in
   qwen4-35b-a3b)
-    # The last file is an n-gram table that is read from disk. UD-IQ2_XXS needs
-    # about 12 GB of memory, UD-Q4_K_S about 23 GB.
-    repo=unsloth/Qwen4-35B-A3B-GGUF
-    rev=3260a77d6f04ad2a5b227b1915b6a1d148140fad
-    quant=${quant:-UD-IQ2_XXS}
-    files=("$quant/Qwen4-35B-A3B-$quant-00001-of-00002.gguf"
-           "$quant/Qwen4-35B-A3B-$quant-00002-of-00002.gguf")
+    # The last file is an n-gram table that is read from disk. 2.6bpw (Ora) and
+    # UD-IQ2_XXS (Unsloth) need about 12 GB of memory each. Ora's makers measured
+    # better tool use over several turns at that size (54.2 against 50.7 on BFCL
+    # multi-turn), and it needs no penalty on repeated words.
+    # Low effort: on four CPUs, thinking took two thirds or more of the writing
+    # time, and a task's time ran out before its files were written.
+    quant=${quant:-2.6bpw}
+    case $quant in
+      *bpw)
+        repo=oracomputing/Qwen4-35B-A3B-Ora-GGUF
+        rev=9ec7eff2ded6ad0ed4b62ed43c0de63f1065e07b
+        name=Qwen4-35B-A3B-Ora-$quant ;;
+      *)
+        repo=unsloth/Qwen4-35B-A3B-GGUF
+        rev=3260a77d6f04ad2a5b227b1915b6a1d148140fad
+        name=$quant/Qwen4-35B-A3B-$quant ;;
+    esac
+    files=("$name-00001-of-00002.gguf" "$name-00002-of-00002.gguf")
     options=(--lazy-mode on -ot per_layer_token_embd=CPU
+             --chat-template-kwargs "{\"reasoning_effort\": \"${EFFORT:-low}\"}"
              --temp 1.0 --top-p 0.95 --top-k 20)
     threads=(--threads 4)
     # The smallest builds sometimes loop; their maker advises this min-p and penalty.

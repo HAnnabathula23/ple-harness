@@ -46,7 +46,7 @@ jobs:
           uv pip install --python ../venv/bin/python -r requirements.txt reportlab
       - name: Unit and scripted tests
         run: |
-          for test in test_engtools test_cadtools test_checks test_context test_safety mock_eval; do
+          for test in test_engtools test_cadtools test_checks test_context test_safety test_apps mock_eval; do
             echo "== $test"
             ../venv/bin/python tests/$test.py
           done
