@@ -172,20 +172,40 @@ def pdf_text(data: bytes, pages: Any = None) -> str:
     pdf.close()
 
 
+# what a hyphen follows in the words of engineers
+COMPOUND = set(
+    "non self cross high low long short one two three four half full well cast"
+    " built post pre semi multi co fire water air load wide hot cold".split())
+
+
 def _mended(text: str) -> str:
   """Joins the words that a line end split.
 
   pdfium writes U+FFFE for the hyphen, so that nobody finds "non-combustible" or
   "specification". Whether the hyphen belongs to the word, the rest of the
-  document may tell; if not, it stays.
+  document may tell. If not, it stays in a tag ("AHU-EAST") and between two words
+  ("fire-rated"), and goes where one side is no word ("effi-ciently"). Beside a
+  digit it always stays: "Section C-3" is not "C3".
   """
   if "\ufffe" not in text:
     return text
-  known = collections.Counter(re.findall(r"\w+(?:-\w+)*", text.lower()))
+  whole_words = re.sub(r"[\w-]*\ufffe[\w\ufffe-]*", " ", text.lower())
+  known = collections.Counter(re.findall(r"\w+(?:-\w+)*", whole_words))
+  parts = {p for word in known for p in word.split("-")} | COMPOUND
 
   def joined(m: re.Match[str]) -> str:
     whole, parted = m[1] + m[2], f"{m[1]}-{m[2]}"
-    return whole if known[whole.lower()] > known[parted.lower()] else parted
+    one, two = known[whole.lower()], known[parted.lower()]
+    left, right = m[1].rpartition("-")[2], m[2].partition("-")[0]
+    if left[-1].isdigit() or right[0].isdigit():
+      return parted
+    if one or two:
+      return whole if one > two else parted
+    if left[-1].isupper() or right[0].isupper():
+      return parted
+    if left.lower() in COMPOUND or {left.lower(), right.lower()} <= parts:
+      return parted
+    return whole
 
   for _ in range(3):  # a long word may be split more than once
     text = re.sub(r"(\w+(?:-\w+)*)\ufffe(\w+(?:-\w+)*)", joined, text)

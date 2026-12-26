@@ -2,6 +2,7 @@
 
 import io
 import os
+import re
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -35,7 +36,6 @@ def test_pdf():
 
 
 def test_a_bad_page_costs_only_that_page():
-  import re
   pdf = make_pdf()
   kids = re.search(rb"/Kids \[ (\d+) 0 R (\d+) 0 R", pdf)
   first, second = pdf[: kids.start(1)], pdf[kids.end(2):]
@@ -64,9 +64,14 @@ def test_words_that_a_line_end_split():
       "The walls shall be non-", "combustible and self-", "supporting, cast-in-",
       "place. See the specifi-", "cation, or the Specification for 4-",
       "2. A self-supporting, cast-in-place wall; trans-", "verse"))
-  # what the rest of the document tells, and the hyphen as printed where it does not
+  # as the rest of the document has it; if it has neither, by the two halves
   assert "be non-combustible and self-supporting, cast-in-place. See the specification," in text, text
-  assert "trans-verse" in text and "\ufffe" not in text, text
+  assert "transverse" in text and "\ufffe" not in text, text
+  text = engtools.to_text("a.pdf", one_page(
+      "Unit AHU-", "EAST runs effi-", "ciently on a fire-", "rated, steel-", "framed wall of steel;",
+      "it is framed. C3 and C3 are pumps; see Figure C-", "3."))
+  assert "Unit AHU-EAST runs efficiently on a fire-rated, steel-framed wall" in text, text
+  assert re.search(r"see Figure C-\s*3\.", text), text
   # both ways are there: the one that is there more often
   text = engtools.to_text("a.pdf", one_page("A re-", "entry; reentry, re-entry, re-entry"))
   assert "A re-entry; reentry" in text, text
