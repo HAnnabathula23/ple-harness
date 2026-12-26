@@ -183,6 +183,43 @@ After the table. BM-20 is not BM-2.""", text
   assert "[table; its columns stand as on the page]" in text and "|" not in text, text
 
 
+def test_a_font_with_wrong_heights():
+  """Its letters' boxes are their own: "y" is no script's neighbour then."""
+  import reportlab
+  from reportlab.pdfbase import pdfmetrics, ttfonts
+  from reportlab.pdfgen import canvas
+  fonts = os.path.join(os.path.dirname(reportlab.__file__), "fonts")
+  pdfmetrics.registerFont(ttfonts.TTFont("Vera", os.path.join(fonts, "Vera.ttf")))
+
+  def made(turn: int, wrong: bool) -> bytes:
+    buf = io.BytesIO()
+    c = canvas.Canvas(buf, pagesize=(400, 400), pageCompression=0)
+    c.translate(200, 200)
+    c.rotate(turn)
+    c.translate(-200, -200)
+    x = 40
+    for text, size, up in (
+        ("Your gate: 617-387 (Everett), 10", 11, 0), ("-6", 7, 4), (" m/s at y", 11, 0),
+        ("max", 7, -2.5)):
+      c.setFont("Vera", size)
+      c.drawString(x, 300 + up, text)
+      x += pdfmetrics.stringWidth(text, "Vera", size)
+    c.save()
+    data = buf.getvalue()
+    if wrong:  # as some programs do: in points, not in thousandths of the size
+      for name, value in ((b"Ascent", b"9"), (b"Descent", b"-2")):
+        data, count = re.subn(
+            rb"/" + name + rb" (-?[\d.]+)",
+            lambda m: m[0][:-len(m[1])] + value.ljust(len(m[1])), data)  # pylint: disable=cell-var-from-loop
+        assert count == 1, (name, count)
+    return data
+
+  for turn in (0, 90, 180, 270):
+    for wrong in (False, True):
+      text = engtools.to_text("a.pdf", made(turn, wrong))
+      assert "\nYour gate: 617-387 (Everett), 10^-6 m/s at y_max\n" in text, (turn, wrong, text)
+
+
 def test_a_filled_in_form():
   from PIL import Image
   from reportlab.pdfgen import canvas

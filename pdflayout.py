@@ -26,7 +26,9 @@ pdforder finds the places of what was added to the file later.
 from __future__ import annotations
 
 import collections
+import ctypes
 import math
+import statistics
 from typing import Any, NamedTuple, Sequence
 import unicodedata
 
@@ -51,6 +53,10 @@ SMALL = 0.87
 SCRIPT = "+-\u2212\u2013*\u2020\u2021("
 FRACTION = "/\u2044"
 ORDINALS = ("st", "nd", "rd", "th")
+
+SIDES = ("right", "down", "left", "up")
+# a letter's box in Arial, from its line, in sizes of the font
+BELOW, ABOVE = 0.21, 0.905
 
 
 class Char(NamedTuple):
@@ -211,6 +217,7 @@ def _characters(textpage: Any, hyphens: bool) -> list[Char]:
   if not 0 < count <= MOST:
     return []
   box, out, way, half = c.FS_RECTF(), [], "", 0
+  numbers, odd = [], []  # each item's number in pdfium; those with an odd box
   for n in range(count):
     code = c.FPDFText_GetUnicode(page, n)
     if 0xD800 <= code < 0xDC00:  # a letter like U+1D453 comes in two halves
@@ -230,15 +237,90 @@ def _characters(textpage: Any, hyphens: bool) -> list[Char]:
       quarter = c.FPDFText_GetCharAngle(page, n) / (math.pi / 2)  # clockwise
       way = "slanted"
       if abs(quarter - round(quarter)) < 0.05:
-        way = ("right", "down", "left", "up")[round(quarter) % 4]
+        way = SIDES[round(quarter) % 4]
     # the loose box is as high as the font, also for a dot or a dash
     if not c.FPDFText_GetLooseCharBox(page, n, box):
       box.left = box.right = box.bottom = box.top = 0
     item = Char(text, box.left, box.right, box.bottom, box.top, way)
     if code > 0xFFFF and out and out[-1] == item:
       continue  # and pdfium gives it twice
+    if way in SIDES:
+      line, size = _line_and_size(page, n, way)
+      low, high = _across(item)
+      if size and not (
+          0.1 < (line - low) / size < 0.5 and 0.75 < (high - low) / size < 1.7):
+        odd.append(n)
     out.append(item)
+    numbers.append(n)
+  return _as_high_as_arial(page, out, numbers, odd) if odd else out
+
+
+def _as_high_as_arial(
+    page: Any, chars: list[Char], numbers: list[int], odd: list[int]
+) -> list[Char]:
+  """Gives the letters of a font without a sensible height equal boxes.
+
+  Each has a box of its own then: "y" hangs lower than the "o" after it, which
+  looks raised.
+
+  Args:
+    page: The text page.
+    chars: Its characters.
+    numbers: What pdfium counts them as.
+    odd: The numbers of those whose box is not as high as a font.
+  """
+  import pypdfium2.raw as c  # pylint: disable=g-import-not-at-top
+
+  def font(n: int) -> int:
+    item = c.FPDFText_GetTextObject(page, n)
+    found = item and c.FPDFTextObj_GetFont(item)
+    return ctypes.addressof(found.contents) if found else 0
+
+  fonts = {font(n) for n in odd} - {0}
+  places = {
+      at: _line_and_size(page, n, chars[at].way)
+      for at, n in enumerate(numbers) if chars[at].way in SIDES and font(n) in fonts}
+  tall = [(b - a) / size for at, (_, size) in places.items()
+          if size and chars[at].text.isalnum() for a, b in [_across(chars[at])]]
+  if not tall or not 0.3 < statistics.median(tall) < 1:
+    return chars  # the font's size does not fit its letters either
+  out = chars[:]
+  for at, (line, size) in places.items():
+    if size:
+      out[at] = _placed_across(out[at], line - BELOW * size, line + ABOVE * size)
   return out
+
+
+def _line_and_size(page: Any, n: int, way: str) -> tuple[float, float]:
+  """Where the line runs that a character stands on, and its font's size.
+
+  The place is measured across the direction of the text, upwards.
+  """
+  import pypdfium2.raw as c  # pylint: disable=g-import-not-at-top
+
+  x, y, matrix = ctypes.c_double(), ctypes.c_double(), c.FS_MATRIX()
+  if not c.FPDFText_GetCharOrigin(page, n, x, y) or not c.FPDFText_GetMatrix(
+      page, n, matrix):
+    return 0.0, 0.0
+  line = {"right": y.value, "left": -y.value, "up": -x.value, "down": x.value}[way]
+  return line, c.FPDFText_GetFontSize(page, n) * math.hypot(matrix.c, matrix.d)
+
+
+def _across(ch: Char) -> tuple[float, float]:
+  """A character's lower and upper edge, seen in the direction of its text."""
+  turned = _turned(ch, ch.way)
+  return turned.low, turned.high
+
+
+def _placed_across(ch: Char, low: float, high: float) -> Char:
+  """The character with another lower and upper edge."""
+  if ch.way == "right":
+    return ch._replace(low=low, high=high)
+  if ch.way == "left":
+    return ch._replace(low=-high, high=-low)
+  if ch.way == "up":
+    return ch._replace(left=-high, right=-low)
+  return ch._replace(left=low, right=high)
 
 
 def plain_letters(text: str) -> str:
