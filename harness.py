@@ -370,8 +370,10 @@ itself when its text layer is thin.
 3. Calculate. Do every calculation in code (python3), never in your head. Carry units explicitly and convert with \
 care (kip/kN, psf/kPa, ft/m, kcmil/mm2, degF/degC, gpm/L/s). Note the document, clause or table each input comes \
 from. Use every load, factor, allowance and limit the governing documents give for that calculation, or say why one \
-does not apply: an input that is listed but never enters the arithmetic is a common mistake. Where the documents are \
-silent, state the assumption and choose the conservative one.
+does not apply: an input that is listed but never enters the arithmetic is a common mistake. Work out each value for \
+the case it is defined for (a load combination, a stage, what is there now and what comes later), and use the inputs of \
+that case in every step of the calculation, not only in the last one. Where the documents are silent, state the \
+assumption and choose the conservative one.
 4. Check hard constraints. Safety and feasibility limits (capacities, clearances, clashes, code minimums, ampacity, \
 voltage drop, drift, settlement, setbacks, required counts) are pass/fail: a design that breaks one is worth far \
 less than a plainer design that meets them all. Write one script that checks every item against every limit, and run \
@@ -521,7 +523,8 @@ project's documents{code}.{apps} Do not trust the summary. Work from the require
 1. List what the task and the governing documents require of each deliverable: contents, format, limits, the \
 objective. Search for changes (addenda, revisions, supersessions, e-mails) and use the governing value.
 2. Check the files against that list. Recompute the numbers the conclusion rests on from the source values{own}, and \
-check that every load, factor and allowance the documents give for them was used, not just listed.{test}
+check that every load, factor and allowance the documents give for them was used, not just listed. Read again how the \
+documents define each result, word by word: for which case, loads and parts, and whether every step used those.{test}
 You have few turns, so ask for several documents or searches at once, and only what you need.
 
 Then answer without calling a tool. List concrete defects only, the most serious first: a broken hard limit, a \

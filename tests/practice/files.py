@@ -155,7 +155,8 @@ def formulas_in(path: str) -> tuple[int, bool]:
         if isinstance(cell.value, str) and cell.value.startswith("="):
           count += 1
           value = seen[sheet.title][cell.coordinate].value
-          fine &= value is not None and not str(value).startswith("#")
+          # a result of "" reads as None
+          fine &= (value is not None or '""' in cell.value) and not str(value).startswith("#")
   return count, fine
 
 

@@ -60,6 +60,7 @@ def settings(config: str) -> dict[str, str]:
 
 def grade(task: Any, app: str, final: str, state: dict[str, Any]) -> tuple[float, dict]:
   """The score, and each check's result."""
+  final = re.sub(r"(?<=\d),(?=\d{3}(?!\d))", "", final)  # 1,291 is 1291
   checks = {name: bool(ok) for name, ok in task.grade(app, final, state).items()}
   hard = all(ok for name, ok in checks.items() if name.startswith("!"))
   return (sum(checks.values()) / len(checks) if hard else 0.0), checks

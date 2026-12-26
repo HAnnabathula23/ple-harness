@@ -199,7 +199,8 @@ def _open_office(kind: str, data: bytes) -> list[str]:
       if formula and bad_formula(cell.value):
         invalid.append(f"{title}!{cell.coordinate} {cell.value!r:.60}")
       elif formula and value is None:
-        unsaved += 1
+        # a result of "" is saved as no value
+        unsaved += '""' not in str(cell.value)
       elif isinstance(value, str) and NUMBER_TEXT.fullmatch(value.strip()):
         texts.append(f"{title}!{cell.coordinate}")
       elif isinstance(value, str) and XL_ERROR.match(value):

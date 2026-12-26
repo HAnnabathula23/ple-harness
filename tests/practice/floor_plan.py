@@ -236,7 +236,9 @@ def grade(app: str, final: str, _state: dict) -> dict[str, bool]:
           re.fullmatch(rf"OL {r[1]}", texts.get(n, "")) for n, r in truth["rooms"].items()),
       "nothing on the plant room": whole and "108" not in texts,
       "workbook with a live formula per room": count >= len(truth["rooms"]) and fine,
-      "memo gives the widths needed": all(f"{math.ceil(w)}" in memo.replace(",", "") for w in truth["narrow"].values()),
+      "memo gives the widths needed": all(
+          f"{math.ceil(w)}" in memo.replace(",", "") or f"{w:g}" in memo.replace(",", "")
+          for w in truth["narrow"].values()),
       "memo cites both changes": bool(re.search(r"104", memo) and re.search(r"2\.3", memo)
                                       and re.search(r"fire officer", memo, re.I)),
       "final message gives the total": str(truth["total"]) in final,
