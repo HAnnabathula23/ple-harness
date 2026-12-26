@@ -30,6 +30,10 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MAP = re.compile(r"(?<![\w./-])/(app|tmp)(?=/|\b)")
 KEYS = ("MODEL_API_KEY", "LIVE_API_KEY", "OPENAI_API_KEY", "RESULTS_PASSPHRASE")
 MOST_BYTES, AT_ONCE = 100_000, 8
+# a script that wants more memory than a small task container has fails, and is the
+# first to go if the machine runs out: GitHub gives up on a runner that does
+GUARD = ("echo 1000 > /proc/self/oom_score_adj; ulimit -v 4000000;"
+         ' exec nice -n 5 "$@"')
 
 
 def free_port() -> int:
@@ -78,9 +82,9 @@ class Box:
       places = (["--bind", f"{self.root}/app", "/app", "--bind", f"{self.root}/tmp",
                  "/tmp", "--chdir", "/app"] if self.mounted
                 else ["--bind", self.root, self.root])
-      return ["bwrap", "--ro-bind", "/", "/", *places, "--dev", "/dev", "--proc",
-              "/proc", "--unshare-net", "--unshare-pid", "--die-with-parent",
-              "bash", "-c", command]
+      return ["bash", "-c", GUARD, "guard", "bwrap", "--ro-bind", "/", "/", *places,
+              "--dev", "/dev", "--proc", "/proc", "--unshare-net", "--unshare-pid",
+              "--die-with-parent", "bash", "-c", command]
     return ["bash", "-c", command]
 
   # --- one request each ------------------------------------------------------------

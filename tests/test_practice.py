@@ -115,6 +115,17 @@ class Idle(http.server.BaseHTTPRequestHandler):
     self.wfile.write(b"".join(spoken(answer)))
 
 
+def test_a_greedy_script_fails_alone():
+  box = run_practice.Box()
+  if box.wrapper == "bwrap":  # Linux, where the practice runs take place
+    greedy = box.exec({"command": "python3 -c 'print(len(bytearray(6 * 10**9)))'"})
+    assert greedy["exit_code"] and "MemoryError" in greedy["output"], greedy
+    normal = box.exec({"command": "python3 -c 'print(len(bytearray(10**9)))';"
+                                  " cat /proc/self/oom_score_adj"})
+    assert normal["output"].split() == ["1000000000", "1000"], normal
+  box.remove()
+
+
 def test_a_whole_run():
   model = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Idle)
   threading.Thread(target=model.serve_forever, daemon=True).start()

@@ -46,6 +46,8 @@ class Session:
     pass
 
   async def exec(self, command, timeout=120):
+    # test files that run at the same time must not share the marker of the start
+    command = command.replace("/tmp/.harness_t", f"/tmp/.harness_{os.getpid()}_t")
     done = subprocess.run(
         ["bash", "-c", self.before + command], cwd=self.workdir, text=True,
         capture_output=True, timeout=timeout, check=False)
