@@ -35,8 +35,9 @@
 #
 # With regrade = the id of an earlier run, the harness does not run: what it
 # delivered then is graded again, for instance because the judge had run out of
-# time. The judge answers without thinking first (ci/judge.py). With spoil, every
-# value in that work is changed first, to see whether the judge notices.
+# time. The judge answers without thinking first (ci/judge.py), unless judge_effort
+# says low. With spoil, every value in that work is changed first, to see whether
+# the judge notices.
 name: dev-eval
 
 on:
@@ -69,6 +70,11 @@ on:
         description: "To test the judge: change every value in that run's work first (ci/spoil.py)"
         type: boolean
         default: false
+      judge_effort:
+        description: Whether a model that runs here thinks before it judges (slower)
+        type: choice
+        options: [none, low]
+        default: none
 
 permissions:
   contents: read
@@ -198,6 +204,7 @@ jobs:
           QUANT: ${{ inputs.quant }}
           GOOGLE_EXPRESS_KEY: ${{ startsWith(inputs.model, 'gemini-') && secrets.GOOGLE_EXPRESS_KEY || '' }}
           BASETEN_API_KEY: ${{ secrets.BASETEN_API_KEY }}
+          JUDGE_EFFORT: ${{ inputs.judge_effort }}
         run: |
           key=$(openssl rand -hex 24)
           echo "::add-mask::$key"
@@ -230,7 +237,7 @@ jobs:
               http://127.0.0.1:8080/health
           else
             entry/ci/serve_model.sh "$MODEL" "$HOME/model" "$QUANT"
-            nohup python3 entry/ci/judge.py 8081 127.0.0.1:8080 \
+            nohup python3 entry/ci/judge.py 8081 127.0.0.1:8080 "$JUDGE_EFFORT" \
               > "$HOME/model/judge.log" 2>&1 &
             # fails here, not in five hours, if the model refuses such a call
             answer=$(curl -fsS --retry 5 --retry-delay 2 --retry-connrefused --max-time 300 \
@@ -248,6 +255,7 @@ jobs:
           QUANT: ${{ inputs.quant }}
           OVERRIDES: ${{ inputs.env }}
           SPOIL: ${{ inputs.spoil }}
+          JUDGE_EFFORT: ${{ inputs.judge_effort }}
         run: |
           # these models are fast, so they keep most of the committed settings.
           # The rest of the 355 minutes is for building the task's images and for
@@ -265,6 +273,7 @@ jobs:
             --arg quant "$QUANT" --arg limits "$DEV_ENV" \
             --arg env "$OVERRIDES" --arg commit "$GITHUB_SHA" \
             --arg cpu "$(lscpu | sed -n 's/^Model name: *//p')" --arg spoil "$SPOIL" \
+            --arg judge_effort "$JUDGE_EFFORT" \
             '$ARGS.named' > settings.json
 
       - name: Fetch what the earlier run delivered

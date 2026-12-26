@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Passes the judge's calls on to the served model, and turns its thinking off.
+"""Passes the judge's calls on to the served model, by default without thinking.
 
 The kit gives a judge 14 minutes per answer and 28 per grading, and tries again
 when that is over. On four CPUs the model reads a judge's prompt in about 5 minutes
@@ -7,12 +7,13 @@ and writes the answer in 5 to 10 more; the judge asks two questions at a time, a
 the model answers one after the other. So nearly every answer was cut off half
 written, and each new try began at the start: no grading finished.
 
-With `reasoning_effort: none` the model only writes. And an answer that is not there
+With `reasoning_effort: none` the model only writes. (With `low` it thinks first, for
+up to the server's limit: slower, for a judge that should check more.) And an answer that is not there
 in time is not cut off here: the model finishes it, and the judge gets it when it
 asks the same question again. Each answer is given out once, so that a judge who
 asks something twice at the same time gets two.
 
-Usage: python3 ci/judge.py <port> <host:port of the model server>
+Usage: python3 ci/judge.py <port> <host:port of the model server> [none|low]
 Prints one line per call, with times and token counts only. Standard library only.
 """
 
@@ -62,7 +63,7 @@ class Answer:
 
 
 class Relay(http.server.BaseHTTPRequestHandler):
-  upstream = ""
+  upstream, effort = "", "none"
   lock = threading.Lock()
   answers: dict[bytes, list[Answer]] = {}  # by question, those not given out yet
 
@@ -81,7 +82,7 @@ class Relay(http.server.BaseHTTPRequestHandler):
     began = time.time()
     body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
     if self.path.endswith("/chat/completions"):
-      body = json.dumps({**json.loads(body), "reasoning_effort": "none"}).encode()
+      body = json.dumps({**json.loads(body), "reasoning_effort": self.effort}).encode()
     headers = {k: v for k, v in self.headers.items()
                if k.lower() in ("authorization", "content-type", "accept")}
     with self.lock:
@@ -140,5 +141,6 @@ class Relay(http.server.BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
   Relay.upstream = sys.argv[2]
+  Relay.effort = sys.argv[3] if len(sys.argv) > 3 else "none"
   # all addresses: the graders' containers reach it over Docker's bridge
   http.server.ThreadingHTTPServer(("0.0.0.0", int(sys.argv[1])), Relay).serve_forever()
