@@ -30,6 +30,7 @@ case $model in
            "$quant/Qwen4-35B-A3B-$quant-00002-of-00002.gguf")
     options=(--lazy-mode on -ot per_layer_token_embd=CPU
              --temp 1.0 --top-p 0.95 --top-k 20)
+    threads=(--threads 4)
     # The smallest builds sometimes loop; their maker advises this min-p and penalty.
     case $quant in
       UD-IQ1_*|UD-IQ2_XXS) options+=(--min-p 0.01 --presence-penalty 1.5) ;;
@@ -43,9 +44,13 @@ case $model in
     quant=${quant:-UD-IQ3_XXS}
     files=("gemma-4-26B-A4B-it-$quant.gguf")
     options=(--reasoning on --cache-type-k q8_0 --cache-type-v q8_0
-             --ctx-checkpoints 4 --temp 1.0 --top-p 0.95 --top-k 64) ;;
+             --ctx-checkpoints 4 --temp 1.0 --top-p 0.95 --top-k 64)
+    threads=(--threads 3 --threads-batch 4) ;;
   *) echo "unknown model: $model" >&2; exit 1 ;;
 esac
+# The fastest counts measured on GitHub's runner, where llama.cpp would use 2 of
+# the 4 CPUs. A bigger machine keeps llama.cpp's own choice.
+[ "$(nproc)" -gt 4 ] || options+=("${threads[@]}")
 
 mkdir -p "$dir/bin"
 if ! command -v llama-server > /dev/null; then
@@ -74,11 +79,14 @@ done
 ls -l "$dir"/*.gguf
 
 # One slot: the agent, its auditor and the judge call one after another. Saved
-# prompts (--cache-ram, in MiB) let the agent resume after an audit.
+# prompts (--cache-ram, in MiB) let the agent resume after an audit. Repacking
+# would keep a second copy of many weights (4 GB for Gemma) to write about 5%
+# faster, and on a full machine that costs more speed than it brings.
 LLAMA_API_KEY=$MODEL_API_KEY nohup llama-server \
   --model "$dir/${files[0]##*/}" --alias "$model" \
   --host 0.0.0.0 --port 8080 --ctx-size "$CONTEXT" --parallel 1 \
-  --cache-ram "${CACHE_RAM:-768}" --load-mode mmap "${options[@]}" \
+  --cache-ram "${CACHE_RAM:-768}" --load-mode mmap --no-repack \
+  "${options[@]}" \
   > "$dir/server.log" 2>&1 &
 pid=$!
 for _ in $(seq 180); do

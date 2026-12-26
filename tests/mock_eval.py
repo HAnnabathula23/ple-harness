@@ -217,7 +217,9 @@ async def evaluate(port: int, instruction: str) -> dict:
     await ws.send(json.dumps({
         "type": "task", "protocol": 1, "session": "mock",
         "instruction": instruction, "workdir": "/app",
-        "limits": {"agent_timeout_sec": 3600, "exec_timeout_sec": 600,
+        # a slow model needs time for its verification round too
+        "limits": {"agent_timeout_sec": 7200 if LIVE else 3600,
+                   "exec_timeout_sec": 600,
                    "max_output_bytes": 100000, "max_write_bytes": 10000000},
         "mcp_servers": [],
     }))
@@ -405,8 +407,8 @@ def main() -> int:
             "/app/output/F1_bearing.xlsx")),
         "used the 140 kPa addendum (F1 -> 3.3 m)": bool(re.search(
             r"3\.30?\s*(m\b|x|×|by)", answer)),
-        "verification round ran": any("verification round" in line
-                                      for line in log),
+        "verification round ran": any(
+            line.startswith("verification round 1:") for line in log),
         "usage totals logged": any(line.startswith("usage totals")
                                    for line in log),
     }

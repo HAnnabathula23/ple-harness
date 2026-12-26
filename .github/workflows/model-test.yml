@@ -84,7 +84,7 @@ jobs:
           MAX_OUTPUT_TOKENS: "12000"
           REASONING_EFFORT: default
           AUDIT_TURNS: "4"
-          TIME_LIMIT_SEC: "4200"
+          TIME_LIMIT_SEC: "6000"
         run: |
           ../venv/bin/python tests/mock_eval.py --live
       - name: Speed and memory
