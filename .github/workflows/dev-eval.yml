@@ -23,7 +23,7 @@
 #
 # With regrade = the id of an earlier run, the harness does not run: what it
 # delivered then is graded again, for instance because the judge had run out of
-# time. The judge then answers without thinking first, if its model can.
+# time. The judge answers without thinking first (ci/judge.py).
 name: dev-eval
 
 on:
@@ -186,10 +186,16 @@ jobs:
             curl -fsS --retry 20 --retry-delay 1 --retry-connrefused -o /dev/null \
               http://127.0.0.1:8080/health
           else
-            # when only the judge uses the model: it answers one long prompt per
-            # task, and the kit gives it half an hour, too little for thinking too
-            if [ -n "$REGRADE" ]; then export EFFORT=off; fi
             entry/ci/serve_model.sh "$MODEL" "$HOME/model" "$QUANT"
+            nohup python3 entry/ci/judge.py 8081 127.0.0.1:8080 \
+              > "$HOME/model/judge.log" 2>&1 &
+            # fails here, not in five hours, if the model refuses such a call
+            answer=$(curl -fsS --retry 5 --retry-delay 2 --retry-connrefused --max-time 300 \
+              -H "Authorization: Bearer $key" -H 'Content-Type: application/json' \
+              -d '{"messages": [{"role": "user", "content": "Say OK."}], "max_tokens": 8}' \
+              http://127.0.0.1:8081/v1/chat/completions)
+            jq -c '[.choices[0].message.content, .usage]' <<< "$answer"
+            echo "JUDGE_PORT=8081" >> "$GITHUB_ENV"
           fi
 
       - name: Point the entry at the dev model
@@ -230,12 +236,17 @@ jobs:
       - name: Run the task (output goes to the encrypted bundle only)
         env:
           TASK: ${{ matrix.task }}
+          MODEL: ${{ inputs.model }}
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
         run: |
           # only the key file is private: eval/run.py copies the task files, and
           # a grader that runs as another user could not read private copies
           (umask 077; printf 'MODEL_API_KEY=%s\nHF_TOKEN=%s\n' \
-            "$MODEL_API_KEY" "$HF_TOKEN" > local.env)
+            "$MODEL_API_KEY" "$HF_TOKEN" > local.env
+            if [ -n "${JUDGE_PORT:-}" ]; then
+              printf 'JUDGE_BASE_URL=http://localhost:%s/v1\nJUDGE_API_KEY=%s\nJUDGE_MODEL=%s\n' \
+                "$JUDGE_PORT" "$MODEL_API_KEY" "$MODEL" >> local.env
+            fi)
           unset HF_TOKEN
           args=(../entry --model-base-url http://localhost:8080/v1
                 --tasks "$TASK" --out ../run --attempts 2)
@@ -254,6 +265,7 @@ jobs:
           echo "eval/run.py exited with $?"
           # timings only: the server log holds no task text
           grep -E 'prompt eval time|       eval time' "$HOME/model/server.log" | tail -5
+          cat "$HOME/model/judge.log" 2> /dev/null || true
           free -m
 
       - name: Scores
@@ -277,9 +289,9 @@ jobs:
           sudo chown -R "$(id -u):$(id -g)" run 2> /dev/null || true
           mkdir -p run
           # a run that is graded again keeps its own settings and logs
-          for file in settings.json memory.log "$HOME/model/server.log"; do
+          for file in settings.json memory.log "$HOME/model/server.log" "$HOME/model/judge.log"; do
             cp "$file" "run/${REGRADE:+regrade-}$(basename "$file")" \
-              || echo "no $file: the run stopped early"
+              || echo "no $file"
           done
           entry/ci/pack.sh run run.log "$TASK.tgz.enc"
 
