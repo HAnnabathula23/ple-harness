@@ -4,7 +4,8 @@
 `eval/run.py --regrade` replays what a harness delivered, but only for tasks that
 results.json calls a failed judge grading. This marks the task's grading as failed,
 and writes results.json if the run was stopped before it could (GitHub ends a job
-after six hours).
+after six hours). The judge need not be the model that did the work: the entry names
+the judge's, the run's own settings.json the other.
 
 Usage: ci/regrade.py <run dir> <entry dir> <task id> <judge's model>
 """
@@ -15,6 +16,8 @@ import pathlib
 import re
 import sys
 
+from dev_config import SPONSORED
+
 
 def seconds(span: dict) -> float:
   start, end = (
@@ -22,6 +25,10 @@ def seconds(span: dict) -> float:
       for k in ("started_at", "finished_at")
   )
   return (end - start).total_seconds()
+
+
+def route(model: str) -> str:
+  return "google-cloud" if model in SPONSORED else "openai-compatible"
 
 
 def main(run: pathlib.Path, entry: str, task: str, model: str) -> None:
@@ -39,9 +46,10 @@ def main(run: pathlib.Path, entry: str, task: str, model: str) -> None:
   except FileNotFoundError:
     log = (run / "console.log").read_text(errors="replace")
     revision = re.search(r"/tasks/([0-9a-f]{40})\b", log)
+    worker = json.loads((run / "settings.json").read_text())["model"]
     saved = {
         "submission": "eor-harness",
-        "model": f"openai-compatible/{model}",
+        "model": f"{route(worker)}/{worker}",
         "judge_model": model,
         "no_export": False,
         "tasks_repo": "google/physical-engineerings-last-exam",
@@ -50,7 +58,10 @@ def main(run: pathlib.Path, entry: str, task: str, model: str) -> None:
     }
   result = json.loads((trial / "result.json").read_text())
   agent = result.get("agent_result") or {}
-  saved.update(submission_dir=entry, model_base_url="http://localhost:8080/v1")
+  # the kit takes no address for a model of the competition's list
+  local = route(model) == "openai-compatible"
+  saved.update(submission_dir=entry,
+               model_base_url="http://localhost:8080/v1" if local else None)
   saved["tasks"] = [{
       "id": task,
       "score": 0.0,
