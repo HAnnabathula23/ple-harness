@@ -157,7 +157,9 @@ jobs:
 
       - name: Point the entry at the dev model
         env:
+          LABEL: ${{ inputs.label }}
           MODEL: ${{ inputs.model }}
+          QUANT: ${{ inputs.quant }}
           OVERRIDES: ${{ inputs.env }}
         # 4 hours for the harness leaves time for image builds and grading
         # within GitHub's 6-hour job limit; the context fits the served model
@@ -166,6 +168,10 @@ jobs:
             --model "$MODEL" --env "TIME_LIMIT_SEC=14400 \
             COMPACT_AT_TOKENS=44000 MAX_OUTPUT_TOKENS=12000 AUDIT_TURNS=6 $OVERRIDES"
           grep -E '^(model_|  [A-Z_]+:)' entry/submission.yaml
+          # kept with the results, which name the model but no switches
+          jq -n --arg label "$LABEL" --arg tasks "$SPEC" --arg model "$MODEL" \
+            --arg quant "$QUANT" --arg env "$OVERRIDES" \
+            --arg commit "$GITHUB_SHA" '$ARGS.named' > settings.json
 
       - name: Run the task (output goes to the encrypted bundle only)
         env:
@@ -209,6 +215,8 @@ jobs:
         run: |
           rm -f local.env
           sudo chown -R "$(id -u):$(id -g)" run 2> /dev/null || true
+          mkdir -p run
+          cp settings.json run/ || echo "no settings.json: the run stopped early"
           entry/ci/pack.sh run run.log "$TASK.tgz.enc"
 
       - uses: actions/upload-artifact@v4
