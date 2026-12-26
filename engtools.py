@@ -47,6 +47,7 @@ from typing import Any, Iterator
 
 import cadtools
 import officetext
+import pdflayout
 
 TEXT_EXT = {
     ".txt", ".md", ".csv", ".tsv", ".json", ".yaml", ".yml", ".py", ".xml",
@@ -105,7 +106,15 @@ def _cell(value: Any) -> str:
   return str(value).replace("\t", " ").replace("\n", " ")
 
 
-def pdf_text(data: bytes, pages: Any = None) -> str:
+def pdf_text(data: bytes, pages: Any = None, again: bool = False) -> str:
+  """Returns a PDF's text, page by page.
+
+  Args:
+    data: The file's bytes.
+    pages: As in `to_text`.
+    again: Whether a page of which `pdflayout` made something else than pdfium
+      follows once more as pdfium gives it ("--- page 3 again ---"), for a search.
+  """
   import pypdfium2 as pdfium  # pylint: disable=g-import-not-at-top
 
   pdf = pdfium.PdfDocument(data)
@@ -139,7 +148,11 @@ def pdf_text(data: bytes, pages: Any = None) -> str:
             f" {type(exc).__name__}: {str(exc)[:100]})")
         continue
       plain = text
-      text = re.sub(r"[ \t]+\n", "\n", text.replace("\r\n", "\n")).strip()
+      try:
+        text = pdflayout.page_text(textpage, plain)
+      except Exception:  # pylint: disable=broad-exception-caught
+        pass  # better its plain text than none
+      text = _tidy(text)
       if len(text) < 80:
         sparse += 1
       parts.append(f"--- page {i + 1} ---\n{text or '(no text layer)'}")
@@ -155,6 +168,8 @@ def pdf_text(data: bytes, pages: Any = None) -> str:
         parts += officetext.pdf_drawn(pdf, i, plain, told)
       except Exception as exc:  # pylint: disable=broad-exception-caught
         parts.append(f"[markups not read: {type(exc).__name__}]")
+      if again and text != _tidy(plain):
+        parts.append(f"--- page {i + 1} again ---\n{_tidy(plain)}")
     if failed and len(failed) == len(chosen):
       raise ValueError(f"no page of it could be read: {failed[0]}")
     if chosen and sparse >= max(1, len(chosen) // 2):
@@ -170,6 +185,10 @@ def pdf_text(data: bytes, pages: Any = None) -> str:
     return _mended("\n".join(parts))
   finally:
     pdf.close()
+
+
+def _tidy(text: str) -> str:
+  return re.sub(r"[ \t]+\n", "\n", text.replace("\r\n", "\n")).strip()
 
 
 # what a hyphen follows in the words of engineers
@@ -678,6 +697,13 @@ def to_text(
       f"{name} is a binary file ({len(data)} bytes) of a type this tool does"
       " not read; inspect it with bash"
   )
+
+
+def index_text(name: str, data: bytes, max_rows: int) -> str:
+  """A whole document's text for `checks.DocIndex`."""
+  if data[:5] == b"%PDF-" or ext(name) == ".pdf":
+    return pdf_text(data, "all", again=True)
+  return to_text(name, data, "all", None, max_rows)
 
 
 def _png_data_url(image: Any) -> str:

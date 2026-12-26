@@ -77,6 +77,71 @@ def test_words_that_a_line_end_split():
   assert "A re-entry; reentry" in text, text
 
 
+def schedule(turned: bool = False) -> bytes:
+  """A pump schedule that is drawn column by column, with an empty cell."""
+  from reportlab.pdfgen import canvas
+  buf = io.BytesIO()
+  c = canvas.Canvas(buf, pagesize=(792, 792))
+  if turned:
+    c.translate(0, 792)
+    c.rotate(-90)
+  c.setFont("Helvetica", 10)
+  c.drawString(72, 700, "The pumps are selected at 60 F water. Limit: 10")
+  c.setFont("Helvetica", 6)
+  c.drawString(72 + c.stringWidth("The pumps are selected at 60 F water. Limit: 10", "Helvetica", 10), 705, "-6")
+  c.setFont("Helvetica", 10)
+  for x, column in [
+      (72, ["Pump", "P-1", "P-2", "P-3", "P-4"]),
+      (200, ["Flow", "450", "460", "470", "480"]),
+      (300, ["Head", "61", "", "63", "64"]),
+      (400, ["Power", "10.5", "11.5", "12.5", "13.5"]),
+      (500, ["Remarks", "with a spare", "", "standby", ""]),
+  ]:
+    for n, cell in enumerate(column):
+      if cell:
+        c.drawString(x, 660 - 30 * n, cell)
+  c.drawString(500, 648, "flush")
+  c.drawString(500, 618, "seal water unit")
+  c.drawString(500, 606, "by the owner")
+  c.drawString(72, 480, "Pump P-4 is to be ordered by the owner.")
+  c.save()
+  return buf.getvalue()
+
+
+def test_pdf_tables():
+  text = engtools.to_text("a.pdf", schedule())
+  lines = text.splitlines()
+  assert "at 60 F water. Limit: 10^-6" in text, text
+  at = lines.index("[table; its columns stand as on the page]")
+  head = lines[at + 1]
+  assert head.split() == ["Pump", "Flow", "Head", "Power", "Remarks"], text
+  rows = {line.split()[0]: line for line in lines[at + 2:] if line.startswith("P-")}
+  # the pump without a head: its power does not move into the empty cell
+  assert rows["P-2"].split() == ["P-2", "460", "11.5"], text
+  for name in ("P-1", "P-2", "P-3"):
+    assert abs(rows[name].index({"P-1": "10.5", "P-2": "11.5", "P-3": "12.5"}[name]) - head.index("Power")) <= 2, text
+  assert lines[-1] == "Pump P-4 is to be ordered by the owner.", text
+  # the same on a sheet that is turned
+  assert engtools.to_text("a.pdf", schedule(True)) == text
+  # as pdfium has it, once more for the search
+  text = engtools.index_text("a.pdf", schedule(), 100)
+  assert "--- page 1 again ---" in text and "Head\n61\n63" in text, text
+  assert "again" not in engtools.index_text("a.pdf", one_page("Nothing to see"), 100)
+
+
+def test_prose_in_two_columns():
+  from reportlab.pdfgen import canvas
+  buf = io.BytesIO()
+  c = canvas.Canvas(buf)
+  for x, y in ((60, 700), (320, 700), (60, 400), (320, 393)):
+    for n in range(12):
+      c.drawString(x, y - 14 * n, f"the {x}-{y} text of line {n} goes on and on")
+  c.save()
+  text = engtools.to_text("a.pdf", buf.getvalue())
+  assert "[table" not in text, text
+  assert re.findall(r"line (\d+)", text) == [str(n) for n in range(12)] * 4, text
+
+
 def test_letters_that_a_font_does_not_tell():
   note = "[this page's text is not reliable"
   assert note not in engtools.to_text("a.pdf", one_page("W14x90 is 90 lb/ft"))

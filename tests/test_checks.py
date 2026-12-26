@@ -197,6 +197,22 @@ def test_phrases_over_a_line_end():
       "/d/a.pdf: VOID", "/d/a.pdf: [in stamps, signature boxes or fields: FOR INFORMATION ONLY]"]
 
 
+def test_a_page_that_is_there_twice():
+  index = checks.DocIndex()
+  index.add("/d/a.pdf", "--- page 1 ---\nTag     Service    Remark\n"
+            "P-1     chilled    in lieu\n        water      of P-9, 3 ft^2\n"
+            "--- page 1 again ---\nTag Service Remark\nP-1\nchilled\nwater\nin lieu\nof P-9, 3 ft2\n"
+            "--- page 2 ---\nP-1 is chilled water\n")
+  # over two lines of a cell, which only the second look has side by side
+  assert index.search("chilled water") == (
+      "/d/a.pdf [page 1]: chilled water\n/d/a.pdf [page 2]: P-1 is chilled water")
+  assert index.search(checks.CHANGE) == "/d/a.pdf [page 1]: in lieu of P-9, 3 ft2"
+  assert index.search("ft2") == "/d/a.pdf [page 1]: of P-9, 3 ft2"
+  # once is enough
+  assert index.search("p-1") == (
+      "/d/a.pdf [page 1]: P-1 chilled in lieu\n/d/a.pdf [page 2]: P-1 is chilled water")
+
+
 def make_ifc(path: str) -> None:
   """A pipe through a wall, and two pipes that only touch it or each other."""
   import ifcopenshell.api as api

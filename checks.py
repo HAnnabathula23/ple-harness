@@ -76,8 +76,9 @@ SEARCH_SEC = 20
 # formats whose lines end with the page's width and not with the sentence
 WRAPPED = (".pdf", ".txt", ".eml", ".md")
 # how engtools.to_text marks where a page, slide or sheet starts
+AGAIN = " again"
 SEGMENT = re.compile(
-    r"^(?:--- ((?:page|slide) \d+) ---|=== (sheet '.*') \(.*\) ==="
+    r"^(?:--- ((?:page|slide) \d+(?: again)?) ---|=== (sheet '.*') \(.*\) ==="
     r"|=== (.+) ===)$"  # a file in an archive or a mail
 )
 
@@ -511,7 +512,9 @@ class DocIndex:
     """One document's lines that match, and matches that run into the next line.
 
     In a 200-page standard, one line at a time missed one in ten "in lieu of" and
-    one in five "seismic design category".
+    one in five "seismic design category". A page that is there twice (see
+    engtools.pdf_text) tells the second time only what the first time did not have:
+    a phrase over two lines of a table's cell, or "ft2" that also reads "ft^2".
     """
     lines, out = self.docs[path], []
     wrapped = path.lower().endswith(WRAPPED)
@@ -525,7 +528,13 @@ class DocIndex:
         text = both
       if m:
         out.append((place, text, m))
-    return out
+    told = {(place, " ".join(m[0].lower().split())) for place, _, m in out}
+    first = []
+    for place, text, m in out:
+      page = place.removesuffix(AGAIN)
+      if page == place or (page, " ".join(m[0].lower().split())) not in told:
+        first.append((page, text, m))
+    return first
 
   def search(
       self, query: Any, limit: int = 60, per_file: int = 12, width: int = 300

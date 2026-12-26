@@ -3566,7 +3566,7 @@ changed "$(pwd)" {roots}
         text = await (
             self.cad_tables("--dxf-words", data, 5000)
             if engtools.ext(path) == ".dxf"
-            else self.to_text(path, data, {"pages": "all", "max_rows": 5000})
+            else convert(engtools.index_text, path, data, 5000)
         )
       except (taskbridge.TaskError, ValueError, RuntimeError) as exc:
         self.not_indexed.append(path)
