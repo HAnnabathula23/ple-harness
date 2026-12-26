@@ -406,6 +406,18 @@ def test_xlsx_roundtrip():
   assert "1\t" in engtools.to_text("x.xlsx", csv_data) or "2\t1\t2" in engtools.to_text("x.xlsx", csv_data)
 
 
+def test_a_long_sheet_says_what_is_missing():
+  import openpyxl
+  wb = openpyxl.Workbook()
+  for n in range(12):
+    wb.active.append([n, 2 * n])
+  buf = io.BytesIO()
+  wb.save(buf)
+  text = engtools.to_text("a.xlsx", buf.getvalue(), max_rows=5)
+  assert "[stopped after 5 rows: rows 6 to 12 are not shown." in text, text
+  assert "stopped" not in engtools.to_text("a.xlsx", buf.getvalue(), max_rows=12)
+
+
 def test_xlsx_from_broken_text():
   # a bracket is missing between the sheets
   text = ('{"sheets": [{"name": "A", "rows": [["a", "=B2/2"], ["b", 2]],'

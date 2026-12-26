@@ -7,6 +7,7 @@ PDFs are compared with pdftotext's text in the same way, and read in a process o
 their own, as in the harness: some of them crash the library that reads them.
 It prints the names of the files that fail or differ. With --show it also prints a
 few of the words and numbered lines that differ: only for files that are public.
+The names in the environment variable PRINT are printed as both programs read them.
 
   python ci/check_reader.py <folder> [<folder with the other program's .txt files>] [--show]
 """
@@ -33,6 +34,7 @@ LABEL = re.compile(r"^\W*((?:[A-Za-z]{1,8} )?\(?(?:\d+(?:\.\d+)*|[A-Za-z]|[ivxIV
 def words(text: str) -> collections.Counter[str]:
   # one form for ligatures and the like, which programs write in different ways
   text = unicodedata.normalize("NFKC", text).replace("\u00ad", "")
+  text = re.sub(r"(?<=\w)[_^](?=[-\w])", "", text)  # our signs for a script
   return collections.Counter(re.findall(r"\w+", text.lower()))
 
 
@@ -96,6 +98,8 @@ def main(folder: str, other: str = "", show: str = "") -> int:
     if other and kind in (".docx", ".docm", ".pdf") and os.path.exists(twin):
       with open(twin, encoding="utf-8", errors="replace") as f:
         theirs = f.read()
+      if show and name in os.environ.get("PRINT", "").split():
+        print(f"######## {name}: ours\n{text[:6000]}\n######## {name}: theirs\n{theirs[:6000]}")
       want, have = words(theirs), words(text)
       if sum(want.values()) >= 5:
         missing = want - have

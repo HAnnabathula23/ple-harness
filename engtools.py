@@ -499,7 +499,13 @@ def _sheet_text(
     head = head or r
     shown += 1
     if shown >= max_rows:
-      out.append(f"[stopped after {max_rows} rows; pass max_rows to see more]")
+      last = int(re.sub(r"\D", "", dims.rsplit(":", 1)[-1]) or 0)
+      if last > r or not last:
+        rest = f"rows {r + 1} to {last}" if last else "the rows after this one"
+        out.append(
+            f"[stopped after {max_rows} rows: {rest} are not shown. To calculate"
+            " with all of them, load the sheet in Python; to read them, pass"
+            " max_rows]")
       break
   for _, texts in sorted(comments.items()):
     out += texts
