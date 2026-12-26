@@ -140,9 +140,9 @@ def test_an_audit():
     lines = [run_audits.audit(recorder, address, out, "rooftop_unit", planted, "some/model",
                               config, 1, 3600)
              for planted, config in (("crane", "full"), ("weight", "full"), ("", "full"),
-                                     ("crane", "AUDIT_BLIND=1"))]
+                                     ("crane", "AUDIT_BLIND=1"), ("crane", "AUDITORS=2"))]
     assert [(r["audited"], r["found"], r["findings"]) for r in lines] == [
-        (True, True, 1), (True, False, 1), (True, False, 1), (True, True, 1)], lines
+        (True, True, 1), (True, False, 1), (True, False, 1), (True, True, 1), (True, True, 2)], lines
     assert "| some/model | full | 1 of 2 | 1 in 1 audits |" in run_audits.table(lines)
     server.shutdown()
   model.shutdown()

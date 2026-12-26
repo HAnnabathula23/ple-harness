@@ -45,7 +45,8 @@ ple-harness additions (each can be switched off for ablations):
   `AUDIT_TURNS` (default `12`, `0` for a single call) it can also read and
   search the project's documents and, with `AUDIT_BASH`, run calculations in a
   scratch folder. With `AUDIT_BLIND` (default `0`) it is shown the files only
-  after it has worked out the values and results for itself.
+  after it has worked out the values and results for itself. With `AUDITORS=2`
+  one of each kind checks at the same time.
 - `FILE_CHECKS` (default `1`): the harness opens the produced files itself and
   reports the ones that are broken, stale or unfinished. It keeps a copy of
   the deliverables that open, and puts one back if a later step breaks it.
@@ -123,6 +124,8 @@ AUDIT_TURNS = int(os.environ.get("AUDIT_TURNS", "12") or 0)
 AUDIT_BASH = _flag("AUDIT_BASH", True)
 # whether it works out its own results before it is shown the files
 AUDIT_BLIND = _flag("AUDIT_BLIND", False)
+# with 2, a second one checks at the same time as the first, and only it is blind
+AUDITORS = int(os.environ.get("AUDITORS", "1") or 1)
 AUDIT_DIR = "/tmp/audit"
 AUDIT_KEEP = "/tmp/.harness_audit"
 AUDIT_KEEP_BYTES = 500_000_000  # with more than that it gets no shell
@@ -921,16 +924,22 @@ DOC_TOOL_DEFS = [
         text={"type": "string"},
     ),
 ]
-AUDIT_BASH_TOOL = tool(
-    "bash",
-    f"Run a command in the project's container, starting in {AUDIT_DIR}: python3"
-    " to recompute numbers, or a script that tests the delivered files against"
-    f" the limits. Write only under {AUDIT_DIR}; changes to the delivered files"
-    " are undone.",
-    ["command"],
-    command={"type": "string"},
-    timeout_sec={"type": "integer", "description": "Default 120."},
-)
+
+
+def audit_bash(folder: str) -> dict[str, Any]:
+  """The auditor's shell, which starts in `folder`."""
+  return tool(
+      "bash",
+      f"Run a command in the project's container, starting in {folder}: python3"
+      " to recompute numbers, or a script that tests the delivered files against"
+      f" the limits. Write only under {folder}; changes to the delivered files"
+      " are undone.",
+      ["command"],
+      command={"type": "string"},
+      timeout_sec={"type": "integer", "description": "Default 120."},
+  )
+
+
 SEARCH_TOOL = tool(
     "search_documents",
     "Search the text of all the project's documents at once (PDF, Word, Excel,"
@@ -2548,42 +2557,59 @@ changed "$(pwd)" /app /filesystem /workdir /workspace /data /output
         if audit
         else ""
     )
-    blind = audit and AUDIT_BLIND and not earlier
-    messages = [
-        {
-            "role": "system",
-            "content": (
-                AUDITOR_SYSTEM.format(
-                    **(AUDIT_CODE if code else dict.fromkeys(AUDIT_CODE, ""))
-                )
-                if audit
-                else REVIEWER_SYSTEM
-            ),
-        },
-        {
-            "role": "user",
-            "content": (
-                task + record + BLIND_NOTE.format(paths="\n".join(files[:100]))
-                if blind
-                else task
-                + work
-                + record
-                + (BACKCHECK_NOTE.format(findings=earlier) if earlier else "")
-            ),
-        },
-    ]
+
+    def start(blind: bool) -> list[dict[str, Any]]:
+      return [
+          {
+              "role": "system",
+              "content": (
+                  AUDITOR_SYSTEM.format(
+                      **(AUDIT_CODE if code else dict.fromkeys(AUDIT_CODE, ""))
+                  )
+                  if audit
+                  else REVIEWER_SYSTEM
+              ),
+          },
+          {
+              "role": "user",
+              "content": (
+                  task + record + BLIND_NOTE.format(paths="\n".join(files[:100]))
+                  if blind
+                  else task
+                  + work
+                  + record
+                  + (BACKCHECK_NOTE.format(findings=earlier) if earlier else "")
+              ),
+          },
+      ]
+
     if audit:
       turns = max(3, AUDIT_TURNS // 2) if earlier else AUDIT_TURNS
+      ways = [AUDIT_BLIND] if AUDITORS < 2 else [False, True]
+      if earlier:
+        ways = [False]
       try:
-        said = await self.audit(
-            messages, code, turns, work.strip() + COMPARE_NOTE if blind else ""
-        )
+        said = await asyncio.gather(*(
+            self.audit(
+                start(blind),
+                code,
+                turns,
+                work.strip() + COMPARE_NOTE if blind else "",
+                AUDIT_DIR + (f"/{n}" if n else ""),
+            )
+            for n, blind in enumerate(ways)
+        ))
       finally:
         if code:
           await self.guarded(files, False)
-      return findings(said)
+      said = [text for text in map(findings, said) if text]
+      if len(said) < 2:
+        return "".join(said)
+      return "\n\n".join(f"Checker {n}:\n{t}" for n, t in enumerate(said, 1))
     try:
-      reply = await self.ask(messages, "none", self.finish_margin, tools=[])
+      reply = await self.ask(
+          start(False), "none", self.finish_margin, tools=[]
+      )
     except (openai.OpenAIError, asyncio.TimeoutError) as exc:
       await self.session.log(f"review failed: {str(exc)[:200]}")
       return ""
@@ -2679,6 +2705,7 @@ changed "$(pwd)" /app /filesystem /workdir /workspace /data /output
       code: bool = False,
       turns: int = AUDIT_TURNS,
       then: str = "",
+      folder: str = "",
   ) -> str:
     """Runs the reviewer as a short conversation with tools of its own.
 
@@ -2690,6 +2717,7 @@ changed "$(pwd)" /app /filesystem /workdir /workspace /data /output
       turns: How often it may use its tools.
       then: A second message, sent once it has answered the first. The first
         gets at most 60% of the turns.
+      folder: Where its commands start; default AUDIT_DIR.
 
     Returns:
       Its findings, or "" if it did not get to an answer.
@@ -2699,7 +2727,7 @@ changed "$(pwd)" /app /filesystem /workdir /workspace /data /output
         for t in self.tools
         if t["function"]["name"]
         in ("read_document", "search_documents", "read_file")
-    ] + ([AUDIT_BASH_TOOL] if code else [])
+    ] + ([audit_bash(folder or AUDIT_DIR)] if code else [])
     names = {t["function"]["name"] for t in tools}
     # leave the agent time to act on the findings
     reserve = self.finish_margin + VERIFY_MIN_SEC / 2
@@ -2781,7 +2809,8 @@ changed "$(pwd)" /app /filesystem /workdir /workspace /data /output
             args = {
                 **args,
                 "command": (
-                    f"mkdir -p {AUDIT_DIR} && cd {AUDIT_DIR} || exit 1\n"
+                    f"mkdir -p {folder or AUDIT_DIR} &&"
+                    f" cd {folder or AUDIT_DIR} || exit 1\n"
                     + str(args.get("command", ""))
                 ),
             }
@@ -3263,6 +3292,7 @@ changed "$(pwd)" /app /filesystem /workdir /workspace /data /output
       The final summary text, falling back to `self.session.final_message`.
     """
     await self.session.log(f"stopping: {why}")
+    self.brief = max(1, self.brief)  # a few seconds are no time to think
     self.messages.append({
         "role": "user",
         "content": (
