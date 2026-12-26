@@ -168,10 +168,13 @@ jobs:
             --model "$MODEL" --env "TIME_LIMIT_SEC=14400 \
             COMPACT_AT_TOKENS=44000 MAX_OUTPUT_TOKENS=12000 AUDIT_TURNS=6 $OVERRIDES"
           grep -E '^(model_|  [A-Z_]+:)' entry/submission.yaml
-          # kept with the results, which name the model but no switches
+          # kept with the results, which name the model but no switches. The
+          # CPU matters: GitHub's machines differ almost twofold in speed
           jq -n --arg label "$LABEL" --arg tasks "$SPEC" --arg model "$MODEL" \
             --arg quant "$QUANT" --arg env "$OVERRIDES" \
-            --arg commit "$GITHUB_SHA" '$ARGS.named' > settings.json
+            --arg commit "$GITHUB_SHA" \
+            --arg cpu "$(lscpu | sed -n 's/^Model name: *//p')" \
+            '$ARGS.named' > settings.json
 
       - name: Run the task (output goes to the encrypted bundle only)
         env:
