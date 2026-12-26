@@ -322,6 +322,7 @@ def test_agent_reads_cad_and_archives():
     session.files[zipped] = bad[:-30]
     await agent.restore()
     assert session.files[zipped] == session.files["/tmp/kept"]
+    await harness.READER.close()
   asyncio.run(run())
 
 

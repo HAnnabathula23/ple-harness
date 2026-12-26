@@ -10,6 +10,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import zipfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -68,6 +69,20 @@ def test_check_file_notes():
   assert not bad and "1 formula cells have no saved value" in notes[0], notes
   book = engtools.sheets_to_xlsx({"sheets": [{"name": "S", "rows": [[1]]}]})
   assert checks.check_file("s.xlsx", book) == ([], [])
+  # one formatted cell in the far corner does not make it read them all
+  far = openpyxl.Workbook()
+  far.active.append(["Tag", 4.2])
+  far.active["C1"] = "=B1*2"
+  far.active["XFD1048576"].fill = openpyxl.styles.PatternFill(
+      "solid", fgColor="FFFF00")
+  out = io.BytesIO()
+  far.save(out)
+  started = time.monotonic()
+  bad, notes = checks.check_file("s.xlsx", out.getvalue())
+  assert not bad and len(notes) == 1 and notes[0].startswith("1 formula cell")
+  text = engtools.to_text("s.xlsx", out.getvalue(), formulas=True)
+  assert text.endswith("1\tTag\t4.2\t=B1*2"), text
+  assert time.monotonic() - started < 20
 
 
 def test_bad_formula():
@@ -222,6 +237,7 @@ def test_keep_and_restore():
     await agent.check_outputs([r])
     await agent.restore()
     assert session.files[r] == b'{"ok": 2}'
+    await harness.READER.close()
   asyncio.run(run())
 
 
@@ -268,6 +284,7 @@ def test_absent_names():
     agent.inventory = [(9, "/app/files/spec.pdf")]
     await agent.check_outputs([out])
     assert agent.absent([out]) == "s-101.dxf", agent.absent([out])
+    await harness.READER.close()
   asyncio.run(run())
 
 

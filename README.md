@@ -54,10 +54,11 @@ The first four dev runs did change the harness. All four scored 0 (Qwen4-35B-A3B
 | `checks.py` | File checks, document index and the IFC clash check (ifcopenshell) |
 | `engtools.py` | Document conversion, page rendering and Office writers (pypdfium2, python-docx, openpyxl, python-pptx, Pillow) |
 | `cadtools.py` | Tables made of DXF drawings (ezdxf) and IFC models (ifcopenshell) |
+| `reader.py` | Runs the document libraries in a process of their own, so a damaged or enormous file costs one tool call and not the task |
 | `taskbridge.py` | The kit's serve-protocol implementation (unchanged) |
 | `tests/test_engtools.py`, `tests/test_cadtools.py`, `tests/test_checks.py` | Tests for the document tools, the tables of drawings and models, and the file checks |
 | `tests/test_context.py` | Tests how the conversation is trimmed, counting what a prompt cache would have to read again, and what the agent is told as time runs out |
-| `tests/test_safety.py` | Tests that an error in any of the harness's own steps, a full disk, an endless search or an overfull auditor neither ends a task nor loses its files |
+| `tests/test_safety.py` | Tests that an error in any of the harness's own steps, a full disk, an endless search, a file that hangs or crashes its reader, or an overfull auditor neither ends a task nor loses its files |
 | `.github/workflows/tests.yml` | Runs all of these inside the image the kit builds, with the serve container's limits |
 | `ci/serve_model.sh` | Serves an open-weight model (Qwen4-35B-A3B or Gemma 4 26B, both Apache-2.0) with llama.cpp on the same machine |
 | `.github/workflows/model-test.yml` | Checks that a GitHub runner can serve that model and that the harness works with it, on a small made-up task |

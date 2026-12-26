@@ -126,6 +126,34 @@ def bad_formula(text: Any) -> bool:
   return want
 
 
+def _saved_values(
+    data: bytes, held: dict[str, list[Any]]
+) -> dict[tuple[str, int, int], Any]:
+  """Reads the results that a workbook has saved for its formula cells."""
+  import openpyxl  # pylint: disable=g-import-not-at-top
+
+  out: dict[tuple[str, int, int], Any] = {}
+  book = None
+  for title, group in held.items():
+    want = {(c.row, c.column) for c in group if c.data_type == "f"}
+    if not want:
+      continue
+    book = book or openpyxl.load_workbook(
+        io.BytesIO(data), data_only=True, read_only=True
+    )
+    rows = {r for r, _ in want}
+    sheet = book[title]
+    sheet.reset_dimensions()
+    for r, row in enumerate(sheet.iter_rows(values_only=True), start=1):
+      if r in rows:
+        for c, value in enumerate(row, start=1):
+          if (r, c) in want:
+            out[title, r, c] = value
+  if book:
+    book.close()
+  return out
+
+
 def _open_office(kind: str, data: bytes) -> list[str]:
   """Opens an Office file with its library; returns warnings."""
   if kind == ".docx":
@@ -142,31 +170,40 @@ def _open_office(kind: str, data: bytes) -> list[str]:
     return [] if len(deck.slides) else ["the presentation has no slides"]
   import openpyxl  # pylint: disable=g-import-not-at-top
 
-  if len(data) > 5_000_000:  # too much memory cell by cell: only open it
+  with zipfile.ZipFile(io.BytesIO(data)) as z:
+    size = sum(i.file_size for i in z.infolist() if "worksheets" in i.filename)
+  if size > 40_000_000:  # too much memory cell by cell: only open it
     openpyxl.load_workbook(io.BytesIO(data), read_only=True).close()
     return []
-  formulas = openpyxl.load_workbook(io.BytesIO(data))
-  values = openpyxl.load_workbook(io.BytesIO(data), data_only=True)
+  book = openpyxl.load_workbook(io.BytesIO(data))
+  # the cells the file holds: iter_rows() would make all others too, up to the
+  # last row and column
+  held = {
+      sheet.title: list(sheet._cells.values())  # pylint: disable=protected-access
+      for sheet in book.worksheets
+  }
+  saved = _saved_values(data, held)
   cells = unsaved = 0
   errors: list[str] = []
   texts: list[str] = []
   invalid: list[str] = []
-  for sheet in formulas.worksheets:
-    saved = values[sheet.title]
-    for row in sheet.iter_rows():
-      for cell in row:
-        if cell.value is None:
-          continue
-        cells += 1
-        value = saved[cell.coordinate].value
-        if cell.data_type == "f" and bad_formula(cell.value):
-          invalid.append(f"{sheet.title}!{cell.coordinate} {cell.value!r:.60}")
-        elif cell.data_type == "f" and value is None:
-          unsaved += 1
-        elif isinstance(value, str) and NUMBER_TEXT.fullmatch(value.strip()):
-          texts.append(f"{sheet.title}!{cell.coordinate}")
-        elif isinstance(value, str) and XL_ERROR.match(value):
-          errors.append(f"{sheet.title}!{cell.coordinate} {value}")
+  for title, group in held.items():
+    for cell in group:
+      if cell.value is None:
+        continue
+      cells += 1
+      formula = cell.data_type == "f"
+      value = (
+          saved.get((title, cell.row, cell.column)) if formula else cell.value
+      )
+      if formula and bad_formula(cell.value):
+        invalid.append(f"{title}!{cell.coordinate} {cell.value!r:.60}")
+      elif formula and value is None:
+        unsaved += 1
+      elif isinstance(value, str) and NUMBER_TEXT.fullmatch(value.strip()):
+        texts.append(f"{title}!{cell.coordinate}")
+      elif isinstance(value, str) and XL_ERROR.match(value):
+        errors.append(f"{title}!{cell.coordinate} {value}")
   out = []
   if invalid:
     # not "broken": libraries still read the file, and restoring an older copy
@@ -279,6 +316,8 @@ def check_file(
       )
     elif kind == ".ifc" and b"END-ISO-10303-21" not in data[-4096:]:
       broken.append("the IFC file is cut off (no END-ISO-10303-21)")
+  except MemoryError:  # says nothing about the file
+    raise
   except Exception as exc:  # pylint: disable=broad-exception-caught
     broken.append(
         f"does not open as {kind}: {type(exc).__name__}: {exc}"[:300]

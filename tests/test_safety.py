@@ -5,6 +5,7 @@ Run: python tests/test_safety.py (or python -m pytest tests).
 
 import asyncio
 import base64
+import io
 import json
 import os
 import re
@@ -17,8 +18,12 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
 import checks  # noqa: E402
+import engtools  # noqa: E402
 import harness  # noqa: E402
+import pptx  # noqa: E402
+import reader  # noqa: E402
 import taskbridge  # noqa: E402
+from PIL import Image  # noqa: E402
 
 
 class Session:
@@ -55,6 +60,13 @@ class Session:
             "content_b64": base64.b64encode(data).decode()}
 
 
+async def closing(test):
+  try:
+    await test
+  finally:
+    await harness.READER.close()
+
+
 def in_folder(test):
   """Runs an async test in a folder of its own, with the harness's in it."""
   def run():
@@ -65,7 +77,7 @@ def in_folder(test):
       for n in names[:3]:
         setattr(harness, n, f"{d}/{n.lower()}")
       try:
-        asyncio.run(test(d))
+        asyncio.run(closing(test(d)))
       finally:
         for n, value in old.items():
           setattr(harness, n, value)
@@ -482,6 +494,114 @@ async def test_named_files_outside_the_project(d):
   session.workdir = "/app"
   assert agent.delivered(["/tmp/plan/b.json", "/tmp/x.py", "/app/c.csv"]) == [
       "/tmp/plan/b.json", "/app/c.csv"]
+
+
+@in_folder
+async def test_unchecked_files(d):
+  """A file that takes too long to check is neither broken nor good."""
+  agent = harness.Agent(Session(d, "Write output/a.json."))
+  path = write(f"{d}/output/a.json", '{"v": 1}')
+  await agent.check_outputs([path])
+  write(path, '{"v": 2}')
+  limit, reader.LIMIT_SEC = reader.LIMIT_SEC, 0
+  try:
+    broken_files, notes = await agent.check_outputs([path])
+    assert not broken_files
+    assert notes[path][0].startswith("could not be checked: it took more")
+    await agent.restore()  # so its older copy does not replace it
+  finally:
+    reader.LIMIT_SEC = limit
+  assert read(path) == '{"v": 2}'
+
+
+def test_reader_process():
+  """What a document does to its reader never reaches the harness."""
+  async def fails(why, fn, *args):
+    try:
+      await harness.convert(fn, *args)
+    except ValueError as exc:
+      assert why in str(exc), exc
+    else:
+      raise AssertionError(f"no error: {why}")
+
+  async def run():
+    read = lambda: harness.convert(engtools.to_text, "a.csv", b"4.2 kPa")
+    assert await read() == "4.2 kPa"
+    first = harness.READER.proc.pid
+    await fails("BadZipFile", engtools.to_text, "a.docx", b"junk")
+    # what a library prints does not get between the answers
+    assert await harness.convert(print, "a warning") is None
+    assert await read() == "4.2 kPa" and harness.READER.proc.pid == first
+    await fails("crashed", os._exit, 3)
+    assert await read() == "4.2 kPa" and harness.READER.proc.pid != first
+    if sys.platform == "linux":
+      await fails("MemoryError", bytes, 3 * 10**9)
+    limit, reader.LIMIT_SEC = reader.LIMIT_SEC, 0.5
+    try:
+      await fails("was stopped", time.sleep, 60)
+    finally:
+      reader.LIMIT_SEC = limit
+    assert await read() == "4.2 kPa"
+    # two at once wait for each other
+    assert await asyncio.gather(read(), read()) == ["4.2 kPa"] * 2
+    # large answers arrive whole
+    assert len(await harness.convert(bytes, 300_000_000)) == 300_000_000
+    # one that needed much memory makes way for a new process
+    size = await harness.convert(eval, "len(bytearray(1_100_000_000))")
+    assert size == 1_100_000_000 and harness.READER.proc is None
+    assert await read() == "4.2 kPa"
+
+  async def same():
+    """Every library works within the limits of that process."""
+    canvas = Image.new("RGB", (300, 200), "white")
+    pdf, deck = io.BytesIO(), io.BytesIO()
+    canvas.save(pdf, "PDF")
+    pptx.Presentation().save(deck)
+    rows = [["Tag", "=1+2"], ["W12", 4.2]]
+    book = engtools.sheets_to_xlsx({"sheets": [{"name": "S", "rows": rows}]})
+    page = pdf.getvalue()
+    for fn, *args in (
+        (engtools.to_text, "a.docx", engtools.markdown_to_docx("# A\n\n4.2")),
+        (engtools.to_text, "a.xlsx", book),
+        (engtools.to_text, "a.pptx", deck.getvalue()),
+        (engtools.to_text, "a.pdf", page),
+        (engtools.render, "a.pdf", page),
+        (engtools.render, "a.pdf", page, "1", [0, 0, 0.5, 0.5]),
+        (checks.check_file, "a.xlsx", book),
+        (checks.check_file, "a.pptx", deck.getvalue()),
+        (checks.check_file, "a.pdf", page),
+    ):
+      assert await harness.convert(fn, *args) == fn(*args), (fn, args[0])
+    assert (await harness.convert(engtools.markdown_to_docx, "# A"))[:2] == b"PK"
+
+  async def start():
+    await harness.convert(engtools.to_text, "a.csv", b"4.2 kPa")
+    return harness.READER.proc.pid
+
+  last = asyncio.run(start())
+  asyncio.run(closing(run()))  # and it works in another event loop
+  for _ in range(100):  # which ends the first one's process
+    try:
+      os.kill(last, 0)
+    except ProcessLookupError:
+      break
+    time.sleep(0.05)
+  else:
+    raise AssertionError("the process of a closed event loop still runs")
+  asyncio.run(closing(same()))
+
+  async def no_process():
+    call, harness.READER.call = harness.READER.call, refuse
+    try:
+      assert await harness.convert(engtools.to_text, "a.csv", b"x") == "x"
+      await fails("BadZipFile", engtools.to_text, "a.docx", b"junk")
+    finally:
+      harness.READER.call = call
+
+  async def refuse(*_):
+    raise OSError("no more processes")
+
+  asyncio.run(no_process())
 
 
 def test_garbled_answers():

@@ -75,6 +75,7 @@ import cadtools
 import checks
 import engtools
 import openai
+import reader
 import taskbridge
 
 MODEL = os.environ.get("MODEL_NAME", "")
@@ -861,14 +862,20 @@ def named_outputs(instruction: str) -> list[str]:
   return list(dict.fromkeys(OUTPUT_RE.findall(instruction)))[:20]
 
 
-async def convert(fn: Any, *args: Any) -> Any:
-  """Runs an engtools function in a thread; any failure becomes a ValueError.
+READER = reader.Reader()
 
-  Document libraries raise many exception types on a corrupt or misnamed file
-  (zipfile.BadZipFile, PIL's UnidentifiedImageError, python-docx's
-  PackageNotFoundError, LookupError for an unknown charset, ...). The model
-  should see those as a tool error, not end the task.
+
+async def convert(fn: Any, *args: Any) -> Any:
+  """Runs a function of engtools or checks; any failure becomes a ValueError.
+
+  It runs in a process of its own (reader.py), or in a thread if there can be
+  none. The model should see a damaged or enormous document as a tool error,
+  not have it end the task.
   """
+  try:
+    return await READER.call(fn, *args)
+  except OSError:
+    pass
   try:
     return await asyncio.to_thread(fn, *args)
   except Exception as exc:  # pylint: disable=broad-exception-caught
@@ -2323,7 +2330,11 @@ changed "$(pwd)" /app /filesystem /workdir /workspace /data /output
       crcs[path] = checks.crc(data)
       if len(data) > CHECK_FILE_BYTES:
         continue
-      bad, more = await convert(checks.check_file, path, data)
+      unsure = False
+      try:
+        bad, more = await convert(checks.check_file, path, data)
+      except ValueError as exc:  # no verdict: neither broken nor good
+        bad, more, unsure = [], [f"could not be checked: {exc}"], True
       if engtools.ext(path) == ".zip":
         try:  # one bad file inside does not hide the others
           self.packed |= await convert(checks.zip_names, data)
@@ -2334,7 +2345,7 @@ changed "$(pwd)" /app /filesystem /workdir /workspace /data /output
         more = more + await self.check_ifc(data)
       if bad:
         broken[path] = bad
-      else:
+      elif not unsure:
         good.append(path)
       if more:
         notes[path] = more
@@ -3855,4 +3866,7 @@ async def solve(session: taskbridge.Session) -> str:
     cap = time.monotonic() + TIME_LIMIT_SEC
     session.deadline = cap if session.deadline is None else min(
         session.deadline, cap)
-  return await Agent(session).run()
+  try:
+    return await Agent(session).run()
+  finally:
+    await READER.close()

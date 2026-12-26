@@ -216,6 +216,9 @@ def xlsx_text(
       except (ValueError, AttributeError):
         dims = "unknown size"
       out.append(f"=== sheet {name!r} ({dims}) ===")
+      # else every row is filled up to the last column, for a stray cell in the
+      # far corner billions of cells
+      ws.reset_dimensions()
       shown = 0
       for r, row in enumerate(ws.iter_rows(values_only=True), start=1):
         if all(v is None for v in row):
