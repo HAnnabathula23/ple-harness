@@ -37,4 +37,4 @@ jobs:
           pipx install uv
           uv venv -q --python 3.12 ../env
           uv pip install -q --python ../env/bin/python -r requirements.txt
-          ../env/bin/python ci/check_reader.py ../poi/test-data ../theirs
+          ../env/bin/python ci/check_reader.py ../poi/test-data ../theirs --show

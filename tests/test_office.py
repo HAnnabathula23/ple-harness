@@ -4,6 +4,7 @@ Run: python tests/test_office.py (or python -m pytest tests).
 """
 
 import ctypes
+import datetime
 import email.message
 import io
 import os
@@ -208,7 +209,7 @@ def test_word_tables_equations_and_boxes():
   assert "M=(wL^2)/8sqrt(fc)" in text, text
   at = text.index("[table 1]")
   assert text[at + 1 : at + 5] == [
-      "Zone | Load", "Zone | 2.4 kPa", "wide", "[table 2] a | b c | d"], text
+      "Zone | Load", "Zone | 2.4 / kPa", "wide", "[table 2] / a | b / c | d"], text
   # headers, footers and pictures, as python-docx writes them
   doc = docx.Document()
   doc.sections[0].header.paragraphs[0].text = "Section 23 21 13"
@@ -292,6 +293,26 @@ def test_workbook_extras():
   at = text.index("2\t214\t24\t60")
   assert text[at + 1 : at + 3] == ["[comment on B2: Ana, 2026-09-01: Is it 36?]",
                                    "[comment on B2: Ana, 2026-09-02: Yes.]"], text
+
+
+def test_workbook_with_odd_styles():
+  book = openpyxl.Workbook()
+  book.active.append(["Due", datetime.date(2026, 9, 3), 4.5])
+  out = io.BytesIO()
+  with zipfile.ZipFile(io.BytesIO(saved(book))) as old, zipfile.ZipFile(out, "w") as z:
+    for name in old.namelist():
+      text = old.read(name)
+      if name == "xl/styles.xml":  # as some exports have it
+        text, count = re.subn(rb"<fill>.*?</fill>", b"<fill/>", text, flags=re.S)
+        assert count, text
+      z.writestr(name, text)
+  try:
+    openpyxl.load_workbook(io.BytesIO(out.getvalue()))
+  except TypeError:
+    pass
+  else:
+    raise AssertionError("openpyxl opens it now: the workaround can go")
+  assert "1\tDue\t2026-09-03\t4.5" in engtools.to_text("a.xlsx", out.getvalue())
 
 
 def add_markup(pdf, page, kind: int, text: str = "", over: str = "", **more: str) -> None:

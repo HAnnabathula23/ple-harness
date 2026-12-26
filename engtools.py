@@ -100,7 +100,7 @@ def _cell(value: Any) -> str:
   if isinstance(value, float):
     return f"{value:.10g}"
   if isinstance(value, (datetime.datetime, datetime.date)):
-    return value.isoformat()
+    return value.isoformat().removesuffix("T00:00:00")
   return str(value).replace("\t", " ").replace("\n", " ")
 
 
@@ -234,6 +234,31 @@ def _docx_comments(data: bytes) -> str:
   return "\n".join(lines)
 
 
+def _plain_styles(data: bytes) -> bytes:
+  """Takes all styles but the number formats out of a workbook."""
+  out = io.BytesIO()
+  with zipfile.ZipFile(io.BytesIO(data)) as old, zipfile.ZipFile(out, "w") as z:
+    for name in old.namelist():
+      part = old.read(name)
+      if name == "xl/styles.xml":
+        text = part.decode("utf-8", "replace")
+        formats = re.search(r"<numFmts\b.*?</numFmts>", text, re.S)
+        cells = re.search(r"<cellXfs\b.*?</cellXfs>", text, re.S)
+        ids = re.findall(
+            r'<xf\b[^>]*?\bnumFmtId="(\d+)"', cells[0] if cells else "") or ["0"]
+        part = (
+            '<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/'
+            f'2006/main">{formats[0] if formats else ""}<fonts><font/></fonts>'
+            "<fills><fill><patternFill/></fill></fills><borders><border/></borders>"
+            "<cellStyleXfs><xf/>"
+            "</cellStyleXfs><cellXfs>"
+            + "".join(f'<xf numFmtId="{n}"/>' for n in ids)
+            + '</cellXfs><cellStyles><cellStyle name="Normal" xfId="0"'
+            ' builtinId="0"/></cellStyles></styleSheet>')
+      z.writestr(name, part)
+  return out.getvalue()
+
+
 def sheet_rows(ws: Any) -> Iterator[tuple[int, tuple[Any, ...]]]:
   """The rows of a sheet with their numbers; none if the sheet is a chart."""
   if hasattr(ws, "reset_dimensions"):
@@ -253,9 +278,11 @@ def xlsx_text(
     extras = officetext.sheet_extras(data)
   except Exception:  # pylint: disable=broad-exception-caught
     extras = {}  # the values are worth more than what stands beside them
-  wb = openpyxl.load_workbook(
-      io.BytesIO(data), data_only=not formulas, read_only=True
-  )
+  options = {"data_only": not formulas, "read_only": True}
+  try:
+    wb = openpyxl.load_workbook(io.BytesIO(data), **options)
+  except TypeError:  # it does not accept the styles that some programs write
+    wb = openpyxl.load_workbook(io.BytesIO(_plain_styles(data)), **options)
   try:
     names = wb.sheetnames
     chosen = [s for s in names if sheet in (None, "", s)] or names

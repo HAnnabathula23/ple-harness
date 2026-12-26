@@ -18,7 +18,7 @@ sys.path.insert(0, HERE)
 import run_audits  # noqa: E402
 import run_practice  # noqa: E402
 from practice import (  # noqa: E402
-    anchors, cylinders, floor_plan, lift_permit, pipes, rooftop_unit, world)
+    anchors, cylinders, floor_plan, lift_permit, pipes, rooftop_unit, ventilation, world)
 from practice.recorder import spoken  # noqa: E402
 
 
@@ -53,13 +53,13 @@ def failed(task, *missed: str, extra=None) -> list[str]:
 
 
 def test_right_work_gets_full_marks():
-  for task in (anchors, pipes, floor_plan, cylinders, rooftop_unit, lift_permit):
+  for task in (anchors, pipes, floor_plan, cylinders, rooftop_unit, lift_permit, ventilation):
     assert not failed(task), (task.__name__, failed(task))
 
 
 def test_every_missed_change_costs_marks():
-  for task in (anchors, pipes, floor_plan, cylinders, rooftop_unit, lift_permit):
-    for change in task.CHANGES:
+  for task in (anchors, pipes, floor_plan, cylinders, rooftop_unit, lift_permit, ventilation):
+    for change in getattr(task, "SIGNS", task.CHANGES):
       assert failed(task, change), (task.__name__, change)
   assert "!no anchor too small" in failed(anchors, "concrete")
   assert "!the plates in scope, and no others" in failed(anchors, "deleted")
@@ -67,6 +67,9 @@ def test_every_missed_change_costs_marks():
   assert "pump head within 2%" in failed(pipes, "future")
   assert "!no occupant load too low" in failed(floor_plan, "use")
   assert "memo gives the widths needed" in failed(floor_plan, "shared")
+  assert failed(ventilation, "hood") == ["fume hoods in C106", "supply fan"]
+  assert failed(ventilation, "markup") == ["box size 8 as marked", "all boxes"]
+  assert "C207 as scheduled" in failed(ventilation, "withdrawn")
   assert "!the unit is not accepted" in failed(rooftop_unit, "breaker", "crane")
   assert "!one e-mail, to the contractor alone" in failed(
       rooftop_unit, extra=lambda call: call(

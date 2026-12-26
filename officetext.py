@@ -333,7 +333,8 @@ class Word:
     root = self.parts.xml(self.main)
     if root is None:
       raise ValueError("it has no document part")
-    body = [line for line in self.blocks(root.find(f"{W}body")) if line.strip()]
+    body = [line for part in root.iterfind(f"{W}body")
+            for line in self.blocks(part) if line.strip()]
     for number, bits in self.open.items():
       self.anchors.setdefault(number, "".join(bits))
     out = [*self.margins("header"), *self.margins("footer")]
@@ -571,7 +572,10 @@ class Word:
         span = merge = None
         if look is not None:
           span, merge = look.find(f"{W}gridSpan"), look.find(f"{W}vMerge")
-        text = " ".join(" ".join(self.blocks(cell)).split())
+        # lines of a cell often belong to those of the next one
+        text = " / ".join(
+            " ".join(t.split()) for b in self.blocks(cell)
+            for t in b.split("\n") if t.strip())
         if merge is not None and merge.get(f"{W}val") != "restart" and not text:
           text = above.get(column, "")  # it goes on from the row above
         above[column] = text

@@ -3,9 +3,10 @@
 Reads every Word, Excel, PowerPoint, e-mail and PDF file under a folder, and
 compares each Word file with the plain text that LibreOffice makes of it: how
 many of LibreOffice's words, and how many of its clause numbers, the reader has.
-It prints the names of the files that fail or differ, and nothing of their text.
+It prints the names of the files that fail or differ. With --show it also prints a
+few of the words and numbered lines that differ: only for files that are public.
 
-  python ci/check_reader.py <folder> [<folder with LibreOffice's .txt files>]
+  python ci/check_reader.py <folder> [<folder with LibreOffice's .txt files>] [--show]
 """
 
 from __future__ import annotations
@@ -40,7 +41,7 @@ def labels(text: str) -> collections.Counter[tuple[str, str]]:
   return out
 
 
-def main(folder: str, other: str = "") -> int:
+def main(folder: str, other: str = "", show: str = "") -> int:
   signal.signal(signal.SIGALRM, lambda *_: (_ for _ in ()).throw(TimeoutError()))
   count, failed, slow, simple = collections.Counter(), [], [], []
   share, numbers = [], []
@@ -85,23 +86,25 @@ def main(folder: str, other: str = "") -> int:
       want, have = words(theirs), words(text)
       if sum(want.values()) >= 5:
         missing = want - have
-        share.append((1 - sum(missing.values()) / sum(want.values()), name))
+        share.append((1 - sum(missing.values()) / sum(want.values()), name,
+                      list(missing)[:12] if show else ""))
       want, have = labels(theirs), labels(text)
       if want:
         numbers.append((1 - sum((want - have).values()) / sum(want.values()),
-                        sum(want.values()), name))
+                        sum(want.values()), name,
+                        list(want - have)[:: max(1, len(want - have) // 6)] if show else ""))
   print("files:", dict(count), "| with", dict(found))
   for title, items in (("does not open", failed), ("slow", slow)):
     print(f"\n{title}: {len(items)}")
     print("\n".join("  " + x for x in items[:80]))
   if share:
-    print(f"\nLibreOffice's words that are there: mean {sum(s for s, _ in share) / len(share):.4f}"
+    print(f"\nLibreOffice's words that are there: mean {sum(x[0] for x in share) / len(share):.4f}"
           f" over {len(share)} files; the lowest:")
-    print("\n".join(f"  {s:.3f} {n}" for s, n in sorted(share)[:25]))
-    total = sum(n for _, n, _ in numbers)
-    print(f"\nits numbered lines that are there: {sum(s * n for s, n, _ in numbers) / max(1, total):.4f}"
+    print("\n".join(f"  {s:.3f} {n} {m}" for s, n, m in sorted(share)[:25]))
+    total = sum(x[1] for x in numbers)
+    print(f"\nits numbered lines that are there: {sum(x[0] * x[1] for x in numbers) / max(1, total):.4f}"
           f" of {total} in {len(numbers)} files; the lowest:")
-    print("\n".join(f"  {s:.3f} of {n:4} {name}" for s, n, name in sorted(numbers)[:40]))
+    print("\n".join(f"  {s:.3f} of {n:4} {name} {m}" for s, n, name, m in sorted(numbers)[:20]))
   return 0
 
 
