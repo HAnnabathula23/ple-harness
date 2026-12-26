@@ -57,6 +57,8 @@ The first four dev runs did change the harness. All four scored 0 (Qwen4-35B-A3B
 | `taskbridge.py` | The kit's serve-protocol implementation (unchanged) |
 | `tests/test_engtools.py`, `tests/test_cadtools.py`, `tests/test_checks.py` | Tests for the document tools, the tables of drawings and models, and the file checks |
 | `tests/test_context.py` | Tests how the conversation is trimmed, counting what a prompt cache would have to read again, and what the agent is told as time runs out |
+| `tests/test_safety.py` | Tests that an error in any of the harness's own steps, a full disk, an endless search or an overfull auditor neither ends a task nor loses its files |
+| `.github/workflows/tests.yml` | Runs all of these inside the image the kit builds, with the serve container's limits |
 | `ci/serve_model.sh` | Serves an open-weight model (Qwen4-35B-A3B or Gemma 4 26B, both Apache-2.0) with llama.cpp on the same machine |
 | `.github/workflows/model-test.yml` | Checks that a GitHub runner can serve that model and that the harness works with it, on a small made-up task |
 | `.github/workflows/dev-eval.yml`, `ci/` | Dev runs on GitHub Actions: one job per task, with the model served on the runner, results encrypted before upload (`ci/collect.sh` fetches them) |
@@ -66,7 +68,7 @@ The first four dev runs did change the harness. All four scored 0 (Qwen4-35B-A3B
 Run the tests with the packages from `requirements.txt` plus `reportlab`:
 
 ```bash
-for test in test_engtools test_cadtools test_checks test_context mock_eval; do python tests/$test.py; done
+for test in test_engtools test_cadtools test_checks test_context test_safety mock_eval; do python tests/$test.py; done
 ```
 
 To try a real model on any OpenAI-compatible endpoint, such as a local `llama-server`:

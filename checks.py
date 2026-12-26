@@ -31,11 +31,14 @@ opens, is complete and is consistent with the files next to it.
 from __future__ import annotations
 
 import ast
+import contextlib
 import io
 import json
 import posixpath
 import re
+import signal
 import sys
+import threading
 import warnings
 import zipfile
 import zlib
@@ -62,6 +65,8 @@ CHANGE = re.compile(
     r"|\bdo not use\b|\bnot for construction\b",
     re.I,
 )
+# longest search with one pattern, in seconds
+SEARCH_SEC = 20
 # how engtools.to_text marks where a page, slide or sheet starts
 SEGMENT = re.compile(
     r"^(?:--- ((?:page|slide) \d+) ---|=== (sheet '.*') \(.*\) ===)$"
@@ -343,6 +348,29 @@ def crc(data: bytes) -> int:
   return zlib.crc32(data)
 
 
+@contextlib.contextmanager
+def stopped_after(seconds: float):
+  """Raises TimeoutError in the block once `seconds` have passed.
+
+  An unlucky pattern can take hours on a single line, and nothing else runs
+  meanwhile, not even the task's clock. Only the main thread can be stopped.
+  """
+  if threading.current_thread() is not threading.main_thread():
+    yield
+    return
+
+  def stop(*_):
+    raise TimeoutError("the search took too long: use a simpler pattern")
+
+  before = signal.signal(signal.SIGALRM, stop)
+  signal.setitimer(signal.ITIMER_REAL, seconds)
+  try:
+    yield
+  finally:
+    signal.setitimer(signal.ITIMER_REAL, 0)
+    signal.signal(signal.SIGALRM, before)
+
+
 class DocIndex:
   """Searches the text of many documents by regular expression."""
 
@@ -373,6 +401,9 @@ class DocIndex:
 
     Returns:
       One line per hit, "path [page N]: text", then what was left out.
+
+    Raises:
+      TimeoutError: If the pattern takes too long.
     """
     if isinstance(query, str):
       try:
@@ -380,8 +411,12 @@ class DocIndex:
       except re.error:
         query = re.compile(re.escape(query), re.I)
     out, more = [], []
-    for path, lines in self.docs.items():
-      hits = [(p, t, m) for p, t in lines if (m := query.search(t))]
+    with stopped_after(SEARCH_SEC):
+      found = {
+          path: [(p, t, m) for p, t in lines if (m := query.search(t))]
+          for path, lines in self.docs.items()
+      }
+    for path, hits in found.items():
       room = min(per_file, limit - len(out))
       for place, text, m in hits[: max(0, room)]:
         start = max(0, min(m.start() - width // 3, len(text) - width))

@@ -273,6 +273,15 @@ async def clock() -> None:
   s.output += "/app/output/solution.py\n"
   check("until one is written", await a.pace() == "")
 
+  a = agent(Server(4))
+  a.outputs, a.epoch, a.turns = [], 1, 40
+  a.session.output = "(the task names no absolute paths)\n@@CHANGED@@\n"
+  check("a task that names no file still gets a reminder",
+        "No file in the project folders" in await a.pace())
+  a.turns = 80
+  a.mcp_used.add("mail")
+  check("unless the agent works in the task's own apps", await a.pace() == "")
+
 
 async def images() -> None:
   a = agent(Server(4))

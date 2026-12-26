@@ -68,7 +68,6 @@ import tempfile
 import time
 import types
 from typing import Any
-import zipfile
 
 import cadtools
 import checks
@@ -106,6 +105,7 @@ AUDIT_TURNS = int(os.environ.get("AUDIT_TURNS", "12") or 0)
 AUDIT_BASH = _flag("AUDIT_BASH", True)
 AUDIT_DIR = "/tmp/audit"
 AUDIT_KEEP = "/tmp/.harness_audit"
+AUDIT_KEEP_BYTES = 500_000_000  # with more than that it gets no shell
 FILE_CHECKS = _flag("FILE_CHECKS", True)
 SWEEP = DOC_TOOLS and PROBE and _flag("SWEEP", True)
 # turns allowed to finalize after a soft budget runs out
@@ -1475,6 +1475,12 @@ class Agent:
     if DOC_TOOLS:
       self.tools += DOC_TOOL_DEFS + ([VIEW_TOOL] if VISION else [])
 
+  def wanted(self, path: str) -> bool:
+    """Whether the task statement names this file as one to deliver."""
+    return path in self.named or any(
+        path.endswith("/" + o) for o in self.outputs
+    )
+
   def system_prompt(self, mcp: str, left: float | None) -> str:
     """Builds the system prompt for this task."""
     minutes = int(left / 60) if left else "unlimited"
@@ -1497,11 +1503,11 @@ class Agent:
     Returns:
       The final summary message produced by the agent.
     """
-    mcp = await self.connect_mcp()
-    overview = await self.probe() if PROBE else ""
-    sweep = await self.sweep() if SWEEP else ""
+    mcp = await self.safely(self.connect_mcp(), "")
+    overview = await self.safely(self.probe(), "") if PROBE else ""
+    sweep = await self.safely(self.sweep(), "") if SWEEP else ""
     if self.epoch is None:
-      await self.mark_start()
+      await self.safely(self.mark_start(), None)
     left = self.total_sec = self.session.time_left()
     # time kept for the final summary: FINISH_MARGIN_SEC, or a quarter of a
     # short task's time
@@ -1533,6 +1539,29 @@ class Agent:
           f" {self.verified} verification round(s),"
           f" {int(time.monotonic() - self.started)} s"
       )
+
+  async def safely(self, step: Any, default: Any) -> Any:
+    """Awaits a step that the task can do without.
+
+    An error that no code expected would otherwise end the task, with whatever
+    files exist at that point.
+
+    Args:
+      step: The coroutine.
+      default: What to go on with if it fails.
+
+    Returns:
+      Its result, or `default`.
+    """
+    try:
+      return await step
+    except taskbridge.Cancelled:
+      raise
+    except Exception as exc:  # pylint: disable=broad-exception-caught
+      await self.session.log(
+          f"{step.__name__} failed: {type(exc).__name__}: {exc}"[:500]
+      )
+      return default
 
   async def loop(self) -> str:
     """The tool-calling loop: model turn, tools, repeat until done."""
@@ -1584,14 +1613,17 @@ class Agent:
           })
           continue
         if visible(reply.text) or nudges >= 2:
-          if self.should_verify():
-            # the model says it is done: have it check its work first
+          # the model says it is done: have it check its work first
+          check = (
+              await self.safely(self.verify_prompt(text), "")
+              if self.should_verify()
+              else ""
+          )
+          if check:
             nudges, head = 0, ""
-            self.messages.append(
-                {"role": "user", "content": await self.verify_prompt(text)}
-            )
+            self.messages.append({"role": "user", "content": check})
             continue
-          problems = await self.gate()
+          problems = await self.safely(self.gate(), "")
           if problems:
             nudges, head = 0, ""
             self.messages.append({
@@ -1631,11 +1663,11 @@ class Agent:
       if self.wrap_turns is None and self.over_budget():
         self.wrap_turns = 0
         self.messages.append({"role": "user", "content": BUDGET_PROMPT})
-      elif reminder := await self.pace():
+      elif reminder := await self.safely(self.pace(), ""):
         self.messages.append({"role": "user", "content": reminder})
       self.prompt_tokens = self.prompt_size()
       if self.prompt_tokens > self.compact_at() and not self.last_call:
-        await self.compact()
+        await self.safely(self.compact(), False)
 
   # --- ple-harness: workspace probe, verification and budgets -----------------
 
@@ -1761,7 +1793,7 @@ done | sort -u | head -n 300
       return ""
     missing = [n[8:] for n in lines if n.startswith("MISSING ")]
     if self.outputs:
-      if any(f.endswith("/" + o) for o in self.outputs for f in files):
+      if any(map(self.wanted, files)):
         return ""
       missing += [
           o for o in self.outputs if not any(m.endswith(o) for m in missing)
@@ -1773,7 +1805,9 @@ done | sort -u | head -n 300
           + ", ".join(missing[:8])
           + "."
       )
-    return "" if files else "No file in the project folders has changed yet."
+    if files or self.mcp_used:  # some tasks are done in their own apps
+      return ""
+    return "No file in the project folders has changed yet."
 
   async def verify_prompt(self, summary: str) -> str:
     """Builds the next verification round's prompt.
@@ -1886,7 +1920,7 @@ done | sort -u | head -n 300
       try:
         return await self.audit(messages, code)
       finally:
-        if self.audit_ran_code:
+        if code:
           await self.guarded(files, False)
     try:
       reply = await self.stream(messages, "none", self.finish_margin, tools=[])
@@ -1908,17 +1942,21 @@ done | sort -u | head -n 300
     Returns:
       The script.
     """
-    each = f"n=0; for p in {' '.join(map(shlex.quote, files[:300]))}; do"
+    each = f"n=0; for p in {' '.join(map(shlex.quote, files))}; do"
     if save:
+      # all of them or none
+      give_up = f"{{ rm -rf {AUDIT_KEEP}; exit 1; }}"
       return (
-          f"rm -rf {AUDIT_KEEP}; mkdir -p {AUDIT_KEEP} {AUDIT_DIR}; {each}"
-          f' [ -f "$p" ] && [ "$(wc -c < "$p")" -le {CHECK_FILE_BYTES} ] &&'
-          f' cp -p "$p" {AUDIT_KEEP}/$n; n=$((n+1)); done; true'
+          f"rm -rf {AUDIT_KEEP}; mkdir -p {AUDIT_KEEP} {AUDIT_DIR} || exit 1;"
+          f' t=0; {each} if [ -f "$p" ]; then t=$((t + $(wc -c < "$p")));'
+          f" [ $t -le {AUDIT_KEEP_BYTES} ] || {give_up};"
+          f' cp -p "$p" {AUDIT_KEEP}/$n || {give_up}; fi;'
+          " n=$((n+1)); done; true"
       )
     return (
         f"{each} c={AUDIT_KEEP}/$n; n=$((n+1)); [ -f $c ] || continue;"
         ' [ "$(cksum 2>/dev/null < "$p")" = "$(cksum < $c)" ] ||'
-        ' { cp -p $c "$p" && echo "$p"; }; done;'
+        ' { mkdir -p "$(dirname "$p")"; cp -p $c "$p" && echo "$p"; }; done;'
         f" rm -rf {AUDIT_KEEP}"
     )
 
@@ -1959,7 +1997,7 @@ done | sort -u | head -n 300
     files = [f for f in files if not f.startswith("/tmp/")]
     archives = [f for f in files if engtools.ext(f) == ".zip"][:3]
     loose = [f for f in files if engtools.ext(f) != ".zip"]
-    loose.sort(key=lambda f: f not in self.named)
+    loose.sort(key=lambda f: not self.wanted(f))
     seen: set[int] = set()  # CRC-32 of the loose files
     first, rest = [], []
     for path in loose[: 12 - len(archives)] + archives:
@@ -2018,6 +2056,17 @@ done | sort -u | head -n 300
         await self.session.log(f"audit call failed: {str(exc)[:200]}")
         if last:
           messages.pop()
+        long = [
+            m
+            for m in messages
+            if m["role"] == "tool" and len(m["content"]) > 3 * UNREAD_KEEP
+        ]
+        if long and CONTEXT_FULL.search(str(exc)):
+          # better an answer from the start of each result than none
+          for m in long:
+            m["content"] = clip(m["content"], 2 * UNREAD_KEEP)
+          turn = AUDIT_TURNS
+          continue
         failures += 1
         if failures > 3 or isinstance(exc, asyncio.TimeoutError):
           break
@@ -2026,6 +2075,9 @@ done | sort -u | head -n 300
         )
         continue
       await self.report(reply)
+      if not (last or reply.calls or visible(reply.text)):
+        turn = AUDIT_TURNS  # its output went to hidden reasoning: ask again
+        continue
       if last or not reply.calls:
         await self.session.log(f"audit: {turn + 1} turn(s)")
         return visible(reply.text)
@@ -2085,7 +2137,7 @@ done | sort -u | head -n 300
     self.packed = set()
     files = [f for f in files if not f.startswith("/tmp/")]
     # what gets delivered first
-    files.sort(key=lambda f: f not in self.named and engtools.ext(f) != ".zip")
+    files.sort(key=lambda f: not self.wanted(f) and engtools.ext(f) != ".zip")
     for path in files[:CHECK_FILES]:
       if time.monotonic() > end:
         break
@@ -2099,9 +2151,9 @@ done | sort -u | head -n 300
       bad, more = await convert(checks.check_file, path, data)
       if engtools.ext(path) == ".zip":
         try:  # one bad file inside does not hide the others
-          self.packed |= checks.zip_names(data)
+          self.packed |= await convert(checks.zip_names, data)
           archives[path] = data
-        except zipfile.BadZipFile:
+        except ValueError:  # not an archive at all
           pass
       elif engtools.ext(path) == ".ifc" and not bad:
         more = more + await self.check_ifc(data)
@@ -2112,7 +2164,10 @@ done | sort -u | head -n 300
       if more:
         notes[path] = more
     for path, data in archives.items():
-      drift = checks.zip_drift(path, data, crcs)
+      try:
+        drift = await convert(checks.zip_drift, path, data, crcs)
+      except ValueError:
+        continue
       if drift:
         notes[path] = notes.get(path, []) + drift[:5]
     await self.keep(good)
@@ -2153,8 +2208,11 @@ done | sort -u | head -n 300
     slots = dict(self.kept)
     for p in files:
       slots.setdefault(p, f"{KEEP_DIR}/{len(slots):03d}")
+    # by way of a new name: a full disk must not spoil the older copy
     script = f"mkdir -p {KEEP_DIR}" + "".join(
-        f" && cp -p {shlex.quote(p)} {slots[p]}" for p in files
+        f" && cp -p {shlex.quote(p)} {KEEP_DIR}/new"
+        f" && mv -f {KEEP_DIR}/new {slots[p]}"
+        for p in files
     )
     try:
       result = await self.session.exec(script, 60)
@@ -2205,13 +2263,15 @@ done | sort -u | head -n 300
         bad, _ = await convert(checks.check_file, path, data, False)
       except (taskbridge.TaskError, RuntimeError):
         # the agent may have removed a scratch file on purpose
-        bad = ["is missing"] if path in self.named else []
+        bad = ["is missing"] if self.wanted(path) else []
       except ValueError:
         continue
       if bad:
         try:
           await self.session.exec(
-              f"cp -p {copy} {shlex.quote(path)}", 30
+              f"mkdir -p {shlex.quote(posixpath.dirname(path))};"
+              f" cp -p {copy} {shlex.quote(path)}",
+              30,
           )
         except taskbridge.TaskError as exc:
           await self.session.log(f"could not restore {path}: {exc}")
@@ -2391,12 +2451,13 @@ done | sort -u | head -n 300
   async def read_document(self, path: str, **args: Any) -> str:
     text = await self.to_text(path, await self.fetch(path, cache=False), args)
     offset = max(0, int(args.get("offset") or 0))
-    window = text[offset : offset + TOOL_RESULT_CHARS]
-    if offset + TOOL_RESULT_CHARS < len(text):
+    # with the note it must fit in one result, or clip() cuts out the middle
+    end = offset + TOOL_RESULT_CHARS - 200
+    window = text[offset:end]
+    if end < len(text):
       window += (
-          f"\n[... {len(text) - offset - TOOL_RESULT_CHARS} more characters:"
-          f" call again with offset={offset + TOOL_RESULT_CHARS}, or choose"
-          " pages/sheet]"
+          f"\n[... {len(text) - end} more characters: call again with"
+          f" offset={end}, or choose pages/sheet]"
       )
     return window
 
@@ -3186,15 +3247,12 @@ done | sort -u | head -n 300
           if handler
           else f"error: there is no tool named {name}"
       )
+    except taskbridge.Cancelled:
+      raise
     except taskbridge.TaskError as exc:
       return f"error: {exc}"
-    except (
-        AttributeError,
-        KeyError,
-        TypeError,
-        ValueError,
-        RuntimeError,
-    ) as exc:
+    # whatever a tool raises is an answer to the model, not the task's end
+    except Exception as exc:  # pylint: disable=broad-exception-caught
       return f"error: {type(exc).__name__}: {exc}"
 
   def path(self, path: str) -> str:

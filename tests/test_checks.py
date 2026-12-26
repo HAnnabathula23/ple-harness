@@ -192,9 +192,9 @@ class FakeSession:
 
   async def exec(self, command, timeout=0):
     del timeout
-    for part in command.split(" && "):
+    for part in command.replace(";", " &&").split(" && "):
       words = part.split()
-      if words[0] == "cp":
+      if words[0] in ("cp", "mv"):
         if words[2] not in self.files:
           return {"exit_code": 1, "output": ""}
         self.files[words[3]] = self.files[words[2]]
