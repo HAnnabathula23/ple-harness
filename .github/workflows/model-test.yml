@@ -15,6 +15,10 @@ on:
       quant:
         description: Build of that model (empty = the one that fits this runner)
         default: ""
+      only_thinking:
+        description: Only check that a thought ends at its limit (about 15 minutes)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -45,6 +49,7 @@ jobs:
           uv venv --python 3.12 ../venv
           uv pip install --python ../venv/bin/python -r requirements.txt reportlab
       - name: Unit and scripted tests
+        if: ${{ !inputs.only_thinking }}
         run: |
           for test in test_engtools test_office test_cadtools test_checks test_context test_safety test_second test_apps test_practice mock_eval; do
             echo "== $test"
@@ -59,7 +64,12 @@ jobs:
           echo "::add-mask::$key"
           echo "MODEL_API_KEY=$key" >> "$GITHUB_ENV"
           MODEL_API_KEY=$key ci/serve_model.sh "$MODEL" "$HOME/model" "$QUANT"
+      - name: A thought ends at its limit
+        env:
+          MODEL: ${{ inputs.model }}
+        run: python3 ci/check_thinking.py "$MODEL"
       - name: The kit's own check
+        if: ${{ !inputs.only_thinking }}
         env:
           MODEL: ${{ inputs.model }}
         run: |
@@ -77,7 +87,7 @@ jobs:
             --model-base-url http://localhost:8080/v1
 
       - name: Live test
-        if: success() || failure()
+        if: ${{ (success() || failure()) && !inputs.only_thinking }}
         env:
           LIVE_BASE_URL: http://127.0.0.1:8080/v1
           LIVE_MODEL: ${{ inputs.model }}

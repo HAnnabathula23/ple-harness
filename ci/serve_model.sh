@@ -3,7 +3,7 @@
 # no outside API: the kit's dataset terms and the competition FAQ allow a
 # self-hosted model, quantized builds included.
 #
-# Usage: MODEL_API_KEY=... [EFFORT=low] ci/serve_model.sh <model> <folder> [quant]
+# Usage: MODEL_API_KEY=... [EFFORT=low] [THINK=3000] ci/serve_model.sh <model> <folder> [quant]
 # e.g.   MODEL_API_KEY=$(openssl rand -hex 24) ci/serve_model.sh qwen4-35b-a3b ~/model
 #
 # Without a quant it takes the build that fits a 16 GB machine. The server
@@ -68,6 +68,12 @@ case $model in
     threads=(--threads 3 --threads-batch 4) ;;
   *) echo "unknown model: $model" >&2; exit 1 ;;
 esac
+# A thought ends after THINK tokens, about 7 minutes. In five of eight dev runs
+# (commits 67d76d9 and 50ed33a) three to seven replies thought until the output
+# limit, 12,000 tokens or half an hour, and then did nothing: 49% to 97% of all
+# the model wrote. In the other three the median reply had 263 to 1,503 tokens.
+options+=(--reasoning-budget "${THINK:-3000}" --reasoning-budget-message
+          $'\n\nThat is enough thinking for one step. I take the next step now.\n')
 # The fastest counts measured on GitHub's runner, where llama.cpp would use 2 of
 # the 4 CPUs. A bigger machine keeps llama.cpp's own choice.
 [ "$(nproc)" -gt 4 ] || options+=("${threads[@]}")
