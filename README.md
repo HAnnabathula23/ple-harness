@@ -70,7 +70,7 @@ The next four (commit `2b4d9d9`, 5.3 hours each, same tasks and model) scored 0 
 | `ci/serve_model.sh` | Serves an open-weight model (Qwen4-35B-A3B or Gemma 4 26B, both Apache-2.0) with llama.cpp on the same machine |
 | `.github/workflows/model-test.yml` | Checks that a GitHub runner can serve that model and that the harness works with it, on a small made-up task |
 | `.github/workflows/dev-eval.yml`, `ci/` | Dev runs on GitHub Actions: one job per task, with the model served on the runner, results encrypted before upload (`ci/collect.sh` fetches them) |
-| `tests/selftest/` | A made-up task and a scripted model for `dev-eval`'s self-test (tasks = `selftest`), which checks the workflow, the kit's grading and the encrypted results in minutes. Not part of the dev set |
+| `tests/selftest/` | A made-up task and a scripted model for `dev-eval`'s self-test (tasks = `selftest`), which checks the workflow, the kit's grading and the encrypted results in minutes. Not part of the dev set. With model = `scripted`, a real task runs without a model, to see whether its own applications start and what `APP_SURVEY` finds in them |
 | `tests/mock_eval.py` | End-to-end test without Docker: a mock evaluator and a scripted model server run one task through probe, tools, images, verification, the reviewer and a rate-limit retry. With `--live` it uses a real model on a small synthetic footing check |
 
 Run the tests with the packages from `requirements.txt` plus `reportlab`:

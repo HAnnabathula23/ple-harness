@@ -15,6 +15,11 @@
 # With tasks = selftest it sends a made-up task and a scripted model
 # (tests/selftest) through the same steps in a few minutes, to test the workflow
 # itself. That needs no HF_TOKEN, and its score says nothing about the harness.
+#
+# With model = scripted, a real task runs with the scripted model. The tasks that
+# bring their own applications need up to 12 GB and do not fit beside a served
+# model. This shows whether they start and what the harness finds in them.
+# Nothing is delivered, so the score is no result.
 name: dev-eval
 
 on:
@@ -32,7 +37,7 @@ on:
       model:
         description: Open-weight model to serve (see ci/serve_model.sh)
         type: choice
-        options: [qwen4-35b-a3b, gemma-4-26b-a4b]
+        options: [qwen4-35b-a3b, gemma-4-26b-a4b, scripted]
         default: qwen4-35b-a3b
       quant:
         description: Build of that model (empty = the one that fits this runner)
@@ -164,7 +169,7 @@ jobs:
           echo "::add-mask::$key"
           echo "MODEL_API_KEY=$key" >> "$GITHUB_ENV"
           export MODEL_API_KEY=$key
-          if [ "$SPEC" = selftest ]; then
+          if [ "$SPEC" = selftest ] || [ "$MODEL" = scripted ]; then
             mkdir -p "$HOME/model"
             nohup python3 entry/tests/selftest/model.py 8080 > "$HOME/model/server.log" 2>&1 &
             curl -fsS --retry 20 --retry-delay 1 --retry-connrefused -o /dev/null \

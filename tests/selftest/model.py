@@ -1,8 +1,11 @@
-"""A scripted stand-in for the model server, for the dev-eval self-test.
+"""A scripted stand-in for the model server, for runs that test the setup.
 
-It answers OpenAI-compatible chat calls with a fixed plan: read the loads, write
-the answer file, finish. It refuses calls without the key, so a key that does
-not get through the kit's proxy fails the test. Standard library only.
+It answers OpenAI-compatible chat calls with a fixed plan. For the self-test's
+made-up task: read the loads, write the answer file, finish. For a real task
+(dev-eval with model = scripted): look at what the harness found in the task's
+own applications, call some of them, and finish without a deliverable. It refuses
+calls without the key, so a key that does not get through the kit's proxy fails
+the test. Standard library only.
 
 Usage: MODEL_API_KEY=... python3 tests/selftest/model.py 8080
 """
@@ -12,6 +15,7 @@ from __future__ import annotations
 import http.server
 import json
 import os
+import re
 import sys
 
 WORK = (
@@ -21,18 +25,41 @@ WORK = (
     " print(total)\""
 )
 DONE = "The total is 100.0 kN. It is in /app/output/answer.json."
+# what the harness wrote down about each kind of record in the applications
+LOOK = (
+    "cd /tmp/app_records 2>/dev/null || { echo no records; exit 0; }; du -sh .;"
+    " for d in *; do echo; echo \"== $d: $(ls $d | wc -l) files,"
+    " $(cat $d/* | wc -c) bytes\"; head -c 1500 $d/1.txt; done"
+)
+LOOKED = "This was a scripted look at the task. Nothing was delivered."
 
 
-def reply(req: dict) -> tuple[str, list[dict]]:
-  """Returns (text, tool calls) for one request."""
+def look_around(messages: list[dict]) -> tuple[str, list[tuple[str, dict]]]:
+  """The plan for a real task: see what the harness shows of its applications."""
+  turn = sum(m["role"] == "assistant" for m in messages)
+  if turn == 0:
+    return "", [("bash", {"command": LOOK}), ("mcp_find", {"query": "list"}),
+                ("search_documents", {"query": "shall|must|hold"})]
+  if turn == 1:
+    text = "\n".join(str(m["content"]) for m in messages if m["role"] == "tool")
+    names = list(dict.fromkeys(re.findall(r"\b\w+__\w*list_\w+", text)))
+    # without knowing how a tool takes its arguments: one of the two works
+    return "", [("mcp_call", {"tool": name, "arguments": args})
+                for name in names[:4] for args in ({}, {"request": {}})]
+  return LOOKED, []
+
+
+def reply(req: dict) -> tuple[str, list[tuple[str, dict]]]:
+  """Returns (text, [(tool, arguments)]) for one request."""
   messages = req["messages"]
   if "checking engineer" in str(messages[0].get("content")):
     return "No defects found.", []  # the auditor's conversation
+  if "/app/files/loads.csv" not in str(messages[1:2]):
+    return (LOOKED, []) if req.get("tool_choice") == "none" else look_around(messages)
   worked = any(m["role"] == "assistant" for m in messages)
   if worked or req.get("tool_choice") == "none":
     return DONE, []
-  return "", [{"index": 0, "id": "call_0", "type": "function", "function": {
-      "name": "bash", "arguments": json.dumps({"command": WORK})}}]
+  return "", [("bash", {"command": WORK})]
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -55,7 +82,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
     text, calls = reply(req)
     message = {"role": "assistant", "content": text}
     if calls:
-      message["tool_calls"] = calls
+      made = sum(len(m.get("tool_calls") or []) for m in req["messages"])
+      message["tool_calls"] = [
+          {"index": n, "id": f"call_{made + n}", "type": "function",
+           "function": {"name": name, "arguments": json.dumps(args)}}
+          for n, (name, args) in enumerate(calls)]
     finish = "tool_calls" if calls else "stop"
     usage = {"prompt_tokens": 1000, "completion_tokens": 50, "total_tokens": 1050,
              "prompt_tokens_details": {"cached_tokens": 0}}
