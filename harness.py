@@ -517,7 +517,7 @@ words."""
 
 AUDITOR_SYSTEM = """You are the independent checking engineer for a project deliverable. A colleague did the task \
 below. You see the task statement, the text of their files and their summary, and you can open and search the \
-project's documents{code}. Do not trust the summary. Work from the requirements to the files:
+project's documents{code}.{apps} Do not trust the summary. Work from the requirements to the files:
 1. List what the task and the governing documents require of each deliverable: contents, format, limits, the \
 objective. Search for changes (addenda, revisions, supersessions, e-mails) and use the governing value.
 2. Check the files against that list. Recompute the numbers the conclusion rests on from the source values{own}, and \
@@ -549,6 +549,11 @@ Where the two differ, find out who is right before you report a defect. Report t
 results."""
 
 NO_DEFECTS = re.compile(r"\W*no (?:further |remaining |other )?defects\b", re.I)
+
+# what the auditor's prompt says of applications that hold something
+AUDIT_APPS = """ mcp_call lets you look into the task's own applications, with these tools only: {names}. Their \
+records are part of the project's record, and what the engineer cites from one of them is found there, not in a file. \
+Look at every record that the engineer's calls made or changed."""
 
 # what the auditor's prompt says when it may run code, else nothing
 AUDIT_CODE = {
@@ -1830,6 +1835,8 @@ class Agent:
     self.app_files = 0  # answers of applications kept as files
     self.app_calls: list[str] = []  # calls that may have changed something
     self.app_heads: list[str] = []  # what the applications hold, list by list
+    # the applications that hold something or that the agent has changed
+    self.app_kinds: set[str] = set()
     self.app_records: list[tuple[str, str]] = []  # (path, text) of the new ones
     self.app_read = 0  # how many records of the applications were read
     self.index: checks.DocIndex | None = None
@@ -2532,6 +2539,7 @@ changed "$(pwd)" /app /filesystem /workdir /workspace /data /output
       parts.append(f'<file path="{path}">\n{text}\n</file>')
     audit = AUDIT_TURNS > 0 and DOC_TOOLS
     code = audit and AUDIT_BASH and await self.guarded(files, True)
+    readers = self.app_readers()
     task = f"Task statement:\n<task>\n{self.session.instruction}\n</task>"
     work = (
         "\n\nFiles produced:\n"
@@ -2564,7 +2572,10 @@ changed "$(pwd)" /app /filesystem /workdir /workspace /data /output
               "role": "system",
               "content": (
                   AUDITOR_SYSTEM.format(
-                      **(AUDIT_CODE if code else dict.fromkeys(AUDIT_CODE, ""))
+                      apps=AUDIT_APPS.format(names=", ".join(readers))
+                      if readers
+                      else "",
+                      **(AUDIT_CODE if code else dict.fromkeys(AUDIT_CODE, "")),
                   )
                   if audit
                   else REVIEWER_SYSTEM
@@ -2728,7 +2739,10 @@ changed "$(pwd)" /app /filesystem /workdir /workspace /data /output
         if t["function"]["name"]
         in ("read_document", "search_documents", "read_file")
     ] + ([audit_bash(folder or AUDIT_DIR)] if code else [])
-    names = {t["function"]["name"] for t in tools}
+    readers = self.app_readers()
+    if readers:
+      tools += MCP_TOOLS
+    names = {t["function"]["name"] for t in tools} | {*readers}
     # leave the agent time to act on the findings
     reserve = self.finish_margin + VERIFY_MIN_SEC / 2
     seen, turn, brief = 0, 0, False
@@ -2803,6 +2817,13 @@ changed "$(pwd)" /app /filesystem /workdir /workspace /data /output
           result = args
         elif call["name"] not in names:
           result = f"error: there is no tool named {call['name']}"
+        elif call["name"] == "mcp_find":
+          result = self.find_mcp(str(args.get("query", "")), readers)
+        elif not self.may_read(call["name"], args, readers):
+          result = (
+              "error: you may only read, and only with the tools that your"
+              " instructions name"
+          )
         else:
           if call["name"] == "bash":
             self.audit_ran_code = True
@@ -3382,10 +3403,13 @@ changed "$(pwd)" /app /filesystem /workdir /workspace /data /output
     same = [n for n, (_, t) in self.mcp.items() if t["name"] == name]
     return same[0] if len(same) == 1 else name
 
-  async def use_app(self, name: str, args: dict[str, Any]) -> str:
-    """Runs a tool of the task's applications for the agent."""
+  async def use_app(
+      self, name: str, args: dict[str, Any], audit: bool = False
+  ) -> str:
+    """Runs a tool of the task's applications for the agent or the auditor."""
     server, t = self.mcp[name]
-    self.mcp_used.add(server.name)
+    if not audit:
+      self.mcp_used.add(server.name)
     left = self.session.time_left()
     call = server.call(t["name"], await self.file_args(args))
     try:
@@ -3399,7 +3423,8 @@ changed "$(pwd)" /app /filesystem /workdir /workspace /data /output
       result = "error: no answer before the task's time was up"
     except (taskbridge.TaskError, RuntimeError) as exc:
       result = f"error: {exc}"  # it may have been done all the same
-    if apps.changes(t) and not apps.runs_code(t):
+    if apps.changed(t, args):
+      self.app_kinds.add(apps.split_name(t["name"])[0])
       self.app_calls.append(
           f"- {t['name']} {clip(json.dumps(args, ensure_ascii=False), 700)} ->"
           f" {clip(' '.join(result.split()), 240)}"
@@ -3489,13 +3514,24 @@ changed "$(pwd)" /app /filesystem /workdir /workspace /data /output
       if args is None or len(lists) >= SURVEY_LISTS or time.monotonic() > end:
         continue
       records = await self.app_rows(server, t, args, end)
-      if (argument := apps.folder_argument(t)) and records:
-        records = await self.in_folders(
-            server, t, args, argument, records, end
+      if argument := apps.folder_argument(t):
+        look = (
+            self.in_folders  # files, and the folders that hold more of them
+            if apps.with_paths(records, "")
+            else self.in_each_folder
         )
+        records = await look(server, t, args, argument, records, end)
       if records:
         lists.append((name, server, t, records))
+        self.app_kinds.add(apps.split_name(t["name"])[0])
     new, people, copies = [], [], []
+    for name, (server, t) in self.mcp.items():
+      if tables := await self.app_tables(server, t, end):
+        new.append(
+            [f"{name}: a database with {len(tables)} tables and their columns"]
+            + [f"{table}: {', '.join(cols)}" for table, cols in tables.items()]
+        )
+        self.app_kinds.add(apps.split_name(t["name"])[0])
     comments: dict[str, list[dict[str, str]]] = {}
     # the short lists first: if time runs out, more kinds of records are read
     for name, server, t, records in sorted(lists, key=lambda e: len(e[3])):
@@ -3613,6 +3649,55 @@ changed "$(pwd)" /app /filesystem /workdir /workspace /data /output
       more = apps.next_arguments(t, more, data, len(page), len(records))
     return records[:SURVEY_ROWS]
 
+  async def app_tables(
+      self, server: MCPServer, t: dict[str, Any], end: float
+  ) -> dict[str, list[str]]:
+    """Returns the tables of a database that a tool runs SQL on, if any."""
+    argument = apps.sql_argument(t)
+    if not argument:
+      return {}
+    result = await self.survey_call(server, t, {argument: apps.COLUMNS_SQL}, end)
+    return apps.tables(apps.payload(result)) if result else {}
+
+  async def in_each_folder(
+      self, server: MCPServer, t: dict[str, Any], args: dict[str, Any],
+      argument: str, records: list[dict[str, Any]], end: float,
+  ) -> list[dict[str, Any]]:
+    """Lists every folder of a list that shows one folder at a time.
+
+    A mailbox is the usual case: unless it is told otherwise, its list shows the
+    inbox only, and nothing says that there is more.
+
+    Args:
+      server: The tool's server.
+      t: The list tool.
+      args: What it was given for the first list.
+      argument: The one that says which folder to list.
+      records: The first list.
+      end: When to stop.
+
+    Returns:
+      The records of all folders, each with the name of its folder.
+    """
+    lister = apps.folder_lister(t, server.tools)
+    folders = await self.app_rows(server, lister, {}, end) if lister else []
+    slots = asyncio.Semaphore(SURVEY_AT_ONCE)
+
+    async def inside(folder: dict[str, Any]) -> list[dict[str, Any]]:
+      value = apps.folder_value(argument, folder)
+      if value is None:
+        return []
+      async with slots:
+        rows = await self.app_rows(server, t, {**args, argument: value}, end)
+      return [{"folder": apps.title(folder), **r} for r in rows]
+
+    pages = await asyncio.gather(*map(inside, folders[:SURVEY_FOLDERS]))
+    found: dict[str, dict[str, Any]] = {}
+    for r in [r for page in pages for r in page] + records:
+      same = {k: v for k, v in r.items() if k != "folder"}
+      found.setdefault(json.dumps(same, sort_keys=True, default=str), r)
+    return list(found.values())[:SURVEY_ROWS]
+
   async def in_folders(
       self, server: MCPServer, t: dict[str, Any], args: dict[str, Any],
       argument: str, records: list[dict[str, Any]], end: float,
@@ -3723,7 +3808,31 @@ changed "$(pwd)" /app /filesystem /workdir /workspace /data /output
       self.app_records.append((path if written else f"{tool} record {n}", text))
     return folder if written else ""
 
-  def find_mcp(self, query: str) -> str:
+  def app_readers(self) -> list[str]:
+    """Names the tools that can read, of the applications worth a look."""
+    return [
+        name
+        for name, (_, t) in self.mcp.items()
+        if apps.split_name(t["name"])[0] in self.app_kinds
+        and (apps.sql_argument(t) or not apps.changes(t))
+    ]
+
+  def may_read(
+      self, name: str, args: dict[str, Any], readers: list[str]
+  ) -> bool:
+    """Whether the auditor may make this call; its other tools are its own."""
+    if name == "mcp_call":
+      name, args = str(args.get("tool", "")), args.get("arguments")
+      if isinstance(args, str):
+        args = parse_arguments({"arguments": args})
+      name = self.mcp_name(name)
+      if name not in readers:
+        return False
+    if name not in self.mcp:
+      return True
+    return not apps.changed(self.mcp[name][1], args if isinstance(args, dict) else {})
+
+  def find_mcp(self, query: str, among: list[str] | None = None) -> str:
     """Finds MCP tools matching `query` and formats their schemas.
 
     Returns as many matching tool schemas as fit within `TOOL_RESULT_CHARS`
@@ -3731,6 +3840,7 @@ changed "$(pwd)" /app /filesystem /workdir /workspace /data /output
 
     Args:
       query: Tool name or search keywords.
+      among: The names of the tools to look at; default all.
 
     Returns:
       Formatted descriptions and JSON parameter schemas of matching tools.
@@ -3748,7 +3858,11 @@ changed "$(pwd)" /app /filesystem /workdir /workspace /data /output
 
     best = [
         item
-        for item in sorted(self.mcp.items(), key=score, reverse=True)[:8]
+        for item in sorted(
+            (e for e in self.mcp.items() if among is None or e[0] in among),
+            key=score,
+            reverse=True,
+        )[:8]
         if score(item) > 0
     ]
     if not best:
@@ -4434,7 +4548,7 @@ changed "$(pwd)" /app /filesystem /workdir /workspace /data /output
               f" (similar names: {', '.join(near)})" if near else ""
           )
       if name in self.mcp:
-        return await self.use_app(name, args)
+        return await self.use_app(name, args, audit)
       if name == "mcp_find":
         return self.find_mcp(str(args.get("query", "")))
       if name == "notes" and DOC_TOOLS:

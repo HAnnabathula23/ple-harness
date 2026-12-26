@@ -65,7 +65,16 @@ SIZES = ("limit", "page_size", "per_page", "pagesize", "max_results", "top")
 # arguments that say which folder a list tool looks into
 FOLDERS = (
     "path", "folder", "directory", "dir", "folder_path", "directory_path",
+    "folder_name", "folder_id", "mailbox", "mailbox_name", "mailbox_id",
 )
+# lists every column of a database, with its table
+COLUMNS_SQL = (
+    "SELECT table_name, column_name FROM information_schema.columns WHERE"
+    " table_schema NOT IN ('information_schema', 'mysql',"
+    " 'performance_schema', 'sys', 'pg_catalog')"
+    " ORDER BY table_name, ordinal_position"
+)
+READING_SQL = re.compile(r"[\s(]*(?:select|show|describe|desc|explain|with)\b", re.I)
 # how an answer says how many records there are in all
 TOTALS = ("total", "total_count", "total_available")
 # fields worth a column in a list of records, in this order
@@ -116,6 +125,42 @@ def changes(tool: dict[str, Any]) -> bool:
 def runs_code(tool: dict[str, Any]) -> bool:
   """Whether a tool runs code, as bash does."""
   return split_name(tool["name"])[1] in ("run", "exec", "execute")
+
+
+def sql_argument(tool: dict[str, Any]) -> str | None:
+  """The argument in which a tool takes an SQL statement, or None."""
+  about_ = f"{tool['name'].replace('_', ' ')} {tool.get('description') or ''}"
+  _, required, _ = arguments(tool)
+  if len(required) == 1 and re.search(r"\bsql\b", about_, re.I):
+    if required[0].lower() in ("sql", "query", "statement", "command"):
+      return required[0]
+  return None
+
+
+def changed(tool: dict[str, Any], args: dict[str, Any]) -> bool:
+  """Whether a call may have changed something in an application."""
+  argument = sql_argument(tool)
+  if argument:
+    args = args.get(arguments(tool)[2]) or args
+    return not READING_SQL.match(str(args.get(argument, "")))
+  return changes(tool) and not runs_code(tool)
+
+
+def tables(data: Any) -> dict[str, list[str]]:
+  """Reads the answer to COLUMNS_SQL: the columns of each table."""
+  if isinstance(data, str):
+    cells = [re.split(r"\t|\s*\|\s*|,", line.strip(" |")) for line in data.splitlines()]
+    pairs = [c for c in cells if len(c) == 2]
+  else:
+    pairs = [
+        [str(v) for k, v in sorted(r.items(), key=lambda e: str(e[0]).lower(), reverse=True)]
+        for r in rows(data) if len(r) == 2
+    ]
+  found: dict[str, list[str]] = {}
+  for table, column in pairs:
+    if table and column and table.lower() != "table_name":
+      found.setdefault(table, []).append(column)
+  return found
 
 
 def settings(tool: dict[str, Any]) -> bool:
@@ -185,10 +230,10 @@ def list_arguments(tool: dict[str, Any]) -> dict[str, Any] | None:
   props, required, _ = arguments(tool)
   if verb not in ("list", "browse") or changes(tool):
     return None
-  if noun in DETAILS or noun in NO_NEWS:
-    return None
-  if required == ["path"]:
-    return {"path": "/"}
+  if noun in NO_NEWS or (noun in DETAILS and required == ["path"]):
+    return None  # the path is that of the record they belong to
+  if len(required) == 1 and required[0] in FOLDERS:
+    return {required[0]: "/"}
   if required:
     return None
   for name in SIZES:
@@ -544,7 +589,7 @@ def details(
   found = []
   for tool in tools:
     other, verb, noun = split_name(tool["name"])
-    if changes(tool) or other != prefix:
+    if changes(tool) or other != prefix or list_arguments(tool) is not None:
       continue
     if verb in ("list", "get") and noun in DETAILS:
       _, required, _ = arguments(tool)
@@ -576,6 +621,33 @@ def folder_argument(tool: dict[str, Any]) -> str | None:
   """The argument that tells a list tool which folder to list, or None."""
   props, _, _ = arguments(tool)
   return next((name for name in FOLDERS if name in props), None)
+
+
+def folder_lister(
+    lister: dict[str, Any], tools: list[dict[str, Any]]
+) -> dict[str, Any] | None:
+  """Finds the tool that lists the folders of a mailbox or another store."""
+  prefix, _, _ = split_name(lister["name"])
+  for tool in tools:
+    other, verb, noun = split_name(tool["name"])
+    if (
+        other == prefix
+        and verb in ("list", "get")
+        and noun.split("_")[-1] in ("folders", "mailboxes", "directories")
+        and tool is not lister
+        and not arguments(tool)[1]
+        and not changes(tool)
+    ):
+      return tool
+  return None
+
+
+def folder_value(argument: str, folder: dict[str, Any]) -> Any:
+  """What to give a list tool to list this folder, or None."""
+  names = ("path", "full_name", "name")
+  ids = ("id", "uid", "key")
+  order = ids + names if argument.endswith("_id") else names + ids
+  return next((folder[k] for k in order if folder.get(k) not in (None, "")), None)
 
 
 def is_folder(record: dict[str, Any]) -> bool:

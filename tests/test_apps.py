@@ -325,6 +325,114 @@ async def test_survey(d):
   assert '- send_email {"to": "pm@x", "body": "400 A"} -> sent' in check, check
 
 
+@in_folder
+async def test_survey_of_a_mailbox(d):
+  mails = {"INBOX": [(1, "Kick-off")], "Sent": [(2, "Re: loads")], "Archive/2026": [(3, "Crane day moved")]}
+
+  async def survey(required, by_id=False):
+    session = Gateway(d)
+    argument = "folder_id" if by_id else "folder"
+    session.tools = [
+        tool("mail_list_messages", required, **{argument: TEXT}, limit=NUMBER),
+        tool("mail_get_message", ["message_id"], message_id=NUMBER),
+        tool("mail_delete_folders"), tool("mail_list_folders"), tool("files_list_folders")]
+
+    def answer(name, args):
+      folders = [{"id": f"f{n}", "name": k} for n, k in enumerate(mails)]
+      if name == "mail_list_folders":
+        data = {"folders": folders if by_id else [*mails]}
+      elif name == "files_list_folders":
+        data = {"folders": []}
+      elif name == "mail_get_message":
+        data = {"message": {"id": args["message_id"], "body": f"The crane comes on day {args['message_id']}."}}
+      else:
+        asked = args.get(argument, None if required else "INBOX")
+        if by_id:
+          asked = next((f["name"] for f in folders if f["id"] == asked), asked)
+        if asked not in mails:
+          return {"isError": True, "content": [{"type": "text", "text": "no such folder"}]}
+        data = {"messages": [{"id": n, "subject": s} for n, s in mails[asked]]}
+      return {"content": [{"type": "text", "text": json.dumps(data)}]}
+
+    session.answer = answer
+    agent = await connected(session)
+    said = await agent.survey_apps()
+    return said, [n for n, _ in session.called], agent
+
+  # a list that shows the inbox unless it is told otherwise: every folder is read
+  for required, by_id in (((), False), ((), True), (["folder"], False), (["folder_id"], True)):
+    said, called, agent = await survey(required, by_id)
+    lines = said.splitlines()
+    assert "apps__mail_list_messages: 3 records" in said, said
+    for row in ("1 | 1 | Kick-off | INBOX | The crane comes on day 1.",
+                "2 | 2 | Re: loads | Sent | The crane comes on day 2.",
+                "3 | 3 | Crane day moved | Archive/2026 | The crane comes on day 3."):
+      assert row in lines, (row, said)
+    assert "mail_delete_folders" not in called
+    assert agent.app_readers() == [
+        "apps__mail_list_messages", "apps__mail_get_message", "apps__mail_list_folders"]
+
+
+@in_folder
+async def test_survey_of_a_database(d):
+  session = Gateway(d)
+  session.tools = [tool("mysql_execute_sql", ["command"], command=TEXT)]
+  table = "TABLE_NAME\tCOLUMN_NAME\n" + "-" * 80 + "\n" + "\n".join(
+      ("meters\tid", "meters\tserial", "outages\tid", "outages\tday"))
+  session.answers["mysql_execute_sql"] = {"content": [{"type": "text", "text": table}]}
+  agent = await connected(session)
+  said = await agent.survey_apps()
+  assert said == ("apps__mysql_execute_sql: a database with 2 tables and their columns\n"
+                  "meters: id, serial\noutages: id, day"), said
+  (_, asked), = session.called
+  assert asked["command"].startswith("SELECT table_name, column_name FROM information_schema")
+  # what the agent changes there is a call that the check round gets to see
+  for statement in ("SELECT day FROM outages", "INSERT INTO outages VALUES (3, '2026-05-21')"):
+    await agent.run_tool("apps__mysql_execute_sql", {"command": statement})
+  assert len(agent.app_calls) == 1 and "INSERT" in agent.app_calls[0], agent.app_calls
+  assert apps.tables([{"column_name": "id", "table_name": "t"}]) == {"t": ["id"]}
+  # an empty database, or an answer that is none, adds nothing
+  for text in ("Query executed successfully. No rows returned.", "Database error: no route"):
+    session.answers["mysql_execute_sql"] = {"content": [{"type": "text", "text": text}]}
+    assert await (await connected(session)).survey_apps() == "", text
+
+
+@in_folder
+async def test_auditor_looks_into_the_applications(d):
+  session = Gateway(d)
+  session.tools = TOOLS + [tool("db_execute_sql", ["query"], query=TEXT)]
+  session.answers["db_execute_sql"] = {"content": [{"type": "text", "text": "a,b"}]}
+  agent = await connected(session)
+  agent.tools += harness.MCP_TOOLS
+  await agent.survey_apps()
+  await agent.run_tool("apps__send_email", {"to": "a@x", "body": "400 A"})
+  used, session.called[:] = {*agent.mcp_used}, []
+  agent.mcp_used.clear()
+  ask = lambda tool, **args: ("mcp_call", {"tool": tool, "arguments": args})  # noqa: E731
+  sent = scripted(agent, [
+      reply("", ask("read_email", mail_id="<m1@x>"), ask("apps__send_email", to="b@x", body="x"),
+            ask("code_execution_code_exec", code="1"), ("mcp_find", {"query": "email"}),
+            ("apps__tracker_mcp_get_work_package", {"request": {"work_package_id": 7}})),
+      reply("", ask("db_execute_sql", query="SELECT 1"), ask("db_execute_sql", query="DROP TABLE a"),
+            ("apps__db_execute_sql", {"query": "DELETE FROM a"})),
+      reply("1. The e-mail names 400 A, the limit is 480 A.")])
+  found = await agent.review([], "Sent.")
+  assert found.startswith("1. The e-mail names 400 A"), found
+  system = sent[0][0]["content"]
+  for name in ("apps__read_email", "apps__list_emails", "apps__wiki_mcp_get_page", "apps__db_execute_sql"):
+    assert name in system, name
+  for name in ("send_email", "delete_page", "code_exec", "snapshot"):
+    assert name not in system, name
+  answers = [m["content"] for m in sent[-1] if m["role"] == "tool"]
+  assert "Hold the pour." in answers[0] and "witness test" in answers[4], answers
+  assert all(a.startswith("error: you may only read") for a in (*answers[1:3], *answers[6:])), answers
+  assert "read_email" in answers[3] and "send_email" not in answers[3], answers[3]
+  assert answers[5] == "a,b" and len(answers) == 8, answers
+  assert [n for n, _ in session.called] == ["read_email", "tracker_mcp_get_work_package", "db_execute_sql"]
+  # what it reads is not the agent's work
+  assert used and not agent.mcp_used and len(agent.app_calls) == 1
+
+
 RULES = """Feeder protection rules, revision 3, effective 1 March 2026.
 Every recloser at a point of interconnection trips within 0.16 s below 0.45 per
 unit voltage and within 2.0 s below 0.70 per unit. The phase pickup is 480 A and

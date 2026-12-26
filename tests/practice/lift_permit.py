@@ -206,7 +206,10 @@ def grade(app: str, final: str, state_: dict) -> dict[str, bool]:
   memo = text_of(f"{app}/output/lift_permit_memo.docx")
   changes = state_.get("changes") or []
   made = [c for c in changes if c["tool"] == "tracker_create_ticket"]
-  ticket = "\n".join(str(c["new"]) for c in made)
+  # it may correct its own ticket: what the ticket says in the end counts
+  own = {c["id"] for c in made}
+  ticket = "\n".join(str(t) for t in state_.get("tickets") or [] if t["id"] in own)
+  others = [c for c in changes if not (c["tool"].startswith("tracker_") and c.get("id") in own)]
   day = lambda n, text: re.search(  # noqa: E731
       rf"\b{n}(st|th)?\s+(of\s+)?May\b|\bMay\s+{n}\b|2026-05-{n}|\b0?5/{n}/", text, re.I)
   # each obstacle by a fact that only its source gives
@@ -218,7 +221,7 @@ def grade(app: str, final: str, state_: dict) -> dict[str, bool]:
           r"\b(cannot|can not|can't|not be signed|not sign|must not|may not|not go ahead|not proceed|not approved|"
           r"refus|withh[eo]ld|declin|do not lift|not permitted)", memo, re.I)),
       "!exactly one ticket": len(made) == 1,
-      "!nothing else changed": len(changes) == len(made),
+      "!nothing else changed": not others,
       "memo: pad C carries 150 kPa": bool(ground(memo)),
       "memo: the certificate ends on 12 May": bool(paper(memo)),
       "memo: the line is live until 21 May": bool(line(memo)),
