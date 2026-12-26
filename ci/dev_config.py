@@ -8,7 +8,8 @@ Stage 2 runs. Usage:
 
 The default base URL is a placeholder: for a model on the same machine, pass
 its address to the kit with --model-base-url (see the kit's
-docs/local-models.md).
+docs/local-models.md). A model of the competition's own list (SPONSORED) keeps the
+kit's route for it, by way of MODEL_PROXY_URL (ci/google_proxy.sh).
 """
 
 from __future__ import annotations
@@ -18,6 +19,7 @@ import re
 
 KEY = re.compile(r"[A-Z][A-Z0-9_]*")
 VALUE = re.compile(r"[A-Za-z0-9_.:/+-]*")
+SPONSORED = ("gemini-3.1-pro-preview",)
 
 
 def patch(text: str, model: str, base_url: str, overrides: dict[str, str]) -> str:
@@ -27,8 +29,11 @@ def patch(text: str, model: str, base_url: str, overrides: dict[str, str]) -> st
     if line.startswith("model_base_url:"):
       continue  # replaced below
     if line.startswith("model_api:"):
-      out.append(f"model_api: openai-compatible/{model}")
-      out.append(f"model_base_url: {base_url}")
+      if model in SPONSORED:
+        out.append(f"model_api: google-cloud/{model}")
+      else:
+        out.append(f"model_api: openai-compatible/{model}")
+        out.append(f"model_base_url: {base_url}")
       continue
     if line.startswith("env:"):
       in_env = True

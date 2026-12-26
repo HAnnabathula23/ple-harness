@@ -28,7 +28,8 @@ import websockets
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MAP = re.compile(r"(?<![\w./-])/(app|tmp)(?=/|\b)")
-KEYS = ("MODEL_API_KEY", "LIVE_API_KEY", "OPENAI_API_KEY", "RESULTS_PASSPHRASE")
+KEYS = ("MODEL_API_KEY", "LIVE_API_KEY", "PROXY_KEY", "OPENAI_API_KEY",
+        "RESULTS_PASSPHRASE")
 MOST_BYTES, AT_ONCE = 100_000, 8
 # a script that wants more memory than a small task container has fails, and is the
 # first to go if the machine runs out: GitHub gives up on a runner that does
