@@ -3551,6 +3551,7 @@ changed "$(pwd)" {roots}
         for size, path in self.inventory
         if engtools.ext(path) in INDEX_EXT
     ]
+    why = []
     # one at a time: pdfium must not run in two threads
     for n, (size, path) in enumerate(docs):
       if n >= INDEX_FILES or time.monotonic() - started > INDEX_SEC:
@@ -3566,8 +3567,9 @@ changed "$(pwd)" {roots}
             if engtools.ext(path) == ".dxf"
             else self.to_text(path, data, {"pages": "all", "max_rows": 5000})
         )
-      except (taskbridge.TaskError, ValueError, RuntimeError):
+      except (taskbridge.TaskError, ValueError, RuntimeError) as exc:
         self.not_indexed.append(path)
+        why.append(f"{path}: {str(exc)[:150]}")
         continue
       self.index.add(path, text)
     marked = sum(
@@ -3579,6 +3581,8 @@ changed "$(pwd)" {roots}
         f" {time.monotonic() - started:.0f} s; {len(self.not_indexed)} left out;"
         f" {marked} with comments, markups or tracked changes"
     )
+    if why:
+      await self.session.log("not read: " + "; ".join(why[:10]))
     return self.index
 
   async def search_documents(self, query: str) -> str:

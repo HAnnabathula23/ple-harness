@@ -1,5 +1,6 @@
 # Tries the document reader on the test files of Apache POI (Apache-2.0), which
-# many different programs wrote, and compares its Word text with LibreOffice's.
+# many different programs wrote, and compares its Word text with LibreOffice's;
+# and on the test PDFs of Mozilla's pdf.js (Apache-2.0), against pdftotext.
 # No model, no competition data, no secrets.
 name: reader
 
@@ -38,3 +39,30 @@ jobs:
           uv venv -q --python 3.12 ../env
           uv pip install -q --python ../env/bin/python -r requirements.txt
           ../env/bin/python ci/check_reader.py ../poi/test-data ../theirs --show
+
+  pdfs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Get the files
+        run: |
+          git clone -q --depth 1 --filter=blob:none --sparse https://github.com/mozilla/pdf.js ../pdfjs
+          git -C ../pdfjs sparse-checkout set test/pdfs
+          git -C ../pdfjs log -1 --format='mozilla/pdf.js %H'
+      - name: Let pdftotext read them
+        run: |
+          sudo apt-get update -q >/dev/null && sudo apt-get install -qy poppler-utils >/dev/null
+          mkdir ../theirs
+          for f in ../pdfjs/test/pdfs/*.pdf; do
+            timeout 60 pdftotext -q "$f" "../theirs/$(basename "$f" .pdf).txt" || true
+          done
+          ls ../theirs | wc -l
+      - name: Read them all
+        run: |
+          pipx install uv
+          uv venv -q --python 3.12 ../env
+          uv pip install -q --python ../env/bin/python -r requirements.txt
+          ../env/bin/python ci/check_reader.py ../pdfjs/test/pdfs ../theirs --show

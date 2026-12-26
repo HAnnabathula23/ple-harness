@@ -34,6 +34,21 @@ def test_pdf():
   assert "cropped" in note
 
 
+def test_a_bad_page_costs_only_that_page():
+  import re
+  pdf = make_pdf()
+  kids = re.search(rb"/Kids \[ (\d+) 0 R (\d+) 0 R", pdf)
+  first, second = pdf[: kids.start(1)], pdf[kids.end(2):]
+  text = engtools.to_text("plan.pdf", first + kids[1] + b" 0 R 99" + second)
+  assert "S-101" in text and "page 2 ---\n(this page could not be read" in text, text
+  try:
+    engtools.to_text("plan.pdf", first + b"98 0 R 99" + second)
+  except ValueError as exc:
+    assert "no page of it could be read" in str(exc)
+  else:
+    raise AssertionError("a document without a page that can be read")
+
+
 def test_docx_roundtrip():
   md = """# Settlement Verification Memo
 

@@ -3,29 +3,36 @@
 Reads every Word, Excel, PowerPoint, e-mail and PDF file under a folder, and
 compares each Word file with the plain text that LibreOffice makes of it: how
 many of LibreOffice's words, and how many of its clause numbers, the reader has.
+PDFs are compared with pdftotext's text in the same way, and read in a process of
+their own, as in the harness: some of them crash the library that reads them.
 It prints the names of the files that fail or differ. With --show it also prints a
 few of the words and numbered lines that differ: only for files that are public.
 
-  python ci/check_reader.py <folder> [<folder with LibreOffice's .txt files>] [--show]
+  python ci/check_reader.py <folder> [<folder with the other program's .txt files>] [--show]
 """
 
 from __future__ import annotations
 
+import asyncio
 import collections
 import os
 import re
 import signal
 import sys
 import time
+import unicodedata
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import engtools  # noqa: E402
+import reader  # noqa: E402
 
 KINDS = (".docx", ".docm", ".xlsx", ".xlsm", ".pptx", ".pptm", ".eml", ".pdf")
 LABEL = re.compile(r"^\W*((?:[A-Za-z]{1,8} )?\(?(?:\d+(?:\.\d+)*|[A-Za-z]|[ivxIVX]+)[.):]*)\s")
 
 
 def words(text: str) -> collections.Counter[str]:
+  # one form for ligatures and the like, which programs write in different ways
+  text = unicodedata.normalize("NFKC", text).replace("\u00ad", "")
   return collections.Counter(re.findall(r"\w+", text.lower()))
 
 
@@ -46,6 +53,8 @@ def main(folder: str, other: str = "", show: str = "") -> int:
   count, failed, slow, simple = collections.Counter(), [], [], []
   share, numbers = [], []
   found = collections.Counter()
+  loop, second = asyncio.new_event_loop(), reader.Reader()
+  reader.LIMIT_SEC = 60
   for path in sorted(os.path.join(d, f) for d, _, fs in os.walk(folder) for f in fs):
     kind = engtools.ext(path)
     if kind not in KINDS:
@@ -55,7 +64,7 @@ def main(folder: str, other: str = "", show: str = "") -> int:
       data = f.read()
     count[kind] += 1
     began = time.monotonic()
-    signal.alarm(60)
+    signal.alarm(0 if kind == ".pdf" else 60)
     try:
       if kind in (".docx", ".docm"):
         try:
@@ -63,6 +72,9 @@ def main(folder: str, other: str = "", show: str = "") -> int:
         except Exception as exc:  # pylint: disable=broad-exception-caught
           simple.append(f"{name}: {type(exc).__name__}: {str(exc)[:80]}")
           raise
+      elif kind == ".pdf":
+        text = loop.run_until_complete(second.call(engtools.to_text, path, data, "all"))
+        found["pages not read"] += len(re.findall(r"^\(this page could not be read", text, re.M))
       else:
         text = engtools.to_text(path, data)
     except Exception as exc:  # pylint: disable=broad-exception-caught
@@ -80,7 +92,7 @@ def main(folder: str, other: str = "", show: str = "") -> int:
         ("notes", r"^\[(?:foot|end)notes\]"), ("form fields", r"^\[form field")):
       found[sign] += bool(re.search(pattern, text, re.M))
     twin = os.path.join(other, os.path.splitext(name)[0].replace(os.sep, "__") + ".txt")
-    if other and kind in (".docx", ".docm") and os.path.exists(twin):
+    if other and kind in (".docx", ".docm", ".pdf") and os.path.exists(twin):
       with open(twin, encoding="utf-8", errors="replace") as f:
         theirs = f.read()
       want, have = words(theirs), words(text)
@@ -98,7 +110,7 @@ def main(folder: str, other: str = "", show: str = "") -> int:
     print(f"\n{title}: {len(items)}")
     print("\n".join("  " + x for x in items[:80]))
   if share:
-    print(f"\nLibreOffice's words that are there: mean {sum(x[0] for x in share) / len(share):.4f}"
+    print(f"\nthe other program's words that are there: mean {sum(x[0] for x in share) / len(share):.4f}"
           f" over {len(share)} files; the lowest:")
     print("\n".join(f"  {s:.3f} {n} {m}" for s, n, m in sorted(share)[:25]))
     total = sum(x[1] for x in numbers)

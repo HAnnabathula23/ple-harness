@@ -113,15 +113,30 @@ def pdf_text(data: bytes, pages: Any = None) -> str:
     chosen = parse_pages(pages, count, 40)
     parts = [f"[PDF, {count} pages; showing {len(chosen)}]"]
     parts += _pdf_contents(pdf) if len(chosen) < count and not pages else []
-    attached = [
-        pdf.get_attachment(n).get_name() for n in range(pdf.count_attachments())]
+    attached = []
+    for n in range(pdf.count_attachments()):
+      try:
+        attached.append(pdf.get_attachment(n).get_name())
+      except Exception:  # pylint: disable=broad-exception-caught
+        attached.append("(name not readable)")
     if attached:
       parts.append(f"[files attached to the PDF: {', '.join(attached)}]")
-    sparse = 0
+    sparse, failed = 0, []
     for i in chosen:
-      page = pdf[i]
-      textpage = page.get_textpage()
-      text = textpage.get_text_range()
+      # a page that cannot be read costs that page, not the document
+      try:
+        page = pdf[i]
+        textpage = page.get_textpage()
+        try:
+          text = textpage.get_text_range()
+        except Exception:  # pylint: disable=broad-exception-caught
+          text = textpage.get_text_bounded()
+      except Exception as exc:  # pylint: disable=broad-exception-caught
+        failed.append(exc)
+        parts.append(
+            f"--- page {i + 1} ---\n(this page could not be read:"
+            f" {type(exc).__name__}: {str(exc)[:100]})")
+        continue
       text = re.sub(r"[ \t]+\n", "\n", text.replace("\r\n", "\n")).strip()
       if len(text) < 80:
         sparse += 1
@@ -130,6 +145,8 @@ def pdf_text(data: bytes, pages: Any = None) -> str:
         parts += officetext.pdf_markups(page, textpage)
       except Exception as exc:  # pylint: disable=broad-exception-caught
         parts.append(f"[markups not read: {type(exc).__name__}]")
+    if failed and len(failed) == len(chosen):
+      raise ValueError(f"no page of it could be read: {failed[0]}")
     if chosen and sparse >= max(1, len(chosen) // 2):
       parts.append(
           "[little or no text on some pages: they may be drawings or scans;"
