@@ -854,12 +854,19 @@ def sheets_to_xlsx(spec: Any) -> bytes:
   import openpyxl  # pylint: disable=g-import-not-at-top
   from openpyxl.styles import Font  # pylint: disable=g-import-not-at-top
 
-  if isinstance(spec, str):
+  if isinstance(spec, str) and spec.lstrip()[:1] in ("{", "["):
     try:
       spec = json.loads(spec)
-    except ValueError:
-      spec = {"sheets": [{"name": "Sheet1",
-                          "rows": list(csv.reader(io.StringIO(spec)))}]}
+    except json.JSONDecodeError as exc:
+      # read as CSV it would make one long row of brackets and quotes
+      raise ValueError(
+          f"nothing was written: the content is not valid JSON ({exc.msg} at"
+          f" character {exc.pos}, after"
+          f" {spec[max(0, exc.pos - 60):exc.pos]!r})"
+      ) from exc
+  if isinstance(spec, str):
+    spec = {"sheets": [{"name": "Sheet1",
+                        "rows": list(csv.reader(io.StringIO(spec)))}]}
   if isinstance(spec, list):
     spec = {"sheets": [{"name": "Sheet1", "rows": spec}]}
   sheets = spec.get("sheets") if isinstance(spec, dict) else None
@@ -870,6 +877,11 @@ def sheets_to_xlsx(spec: Any) -> bytes:
   for n, sheet in enumerate(sheets, start=1):
     ws = wb.create_sheet(str(sheet.get("name") or f"Sheet{n}")[:31])
     for row in sheet.get("rows") or []:
+      if not isinstance(row, (list, tuple)):
+        raise ValueError(
+            "nothing was written: each row must be a list of cells, not"
+            f" {str(row)[:60]!r}"
+        )
       ws.append([_xl_value(v) for v in row])
     if sheet.get("bold_header", True) and ws.max_row >= 1:
       for cell in ws[1]:
@@ -879,6 +891,25 @@ def sheets_to_xlsx(spec: Any) -> bytes:
   buf = io.BytesIO()
   wb.save(buf)
   return buf.getvalue()
+
+
+def sheets_summary(data: bytes) -> str:
+  """Says how large each sheet of a workbook is and how many formulas it has."""
+  import openpyxl  # pylint: disable=g-import-not-at-top
+
+  book = openpyxl.load_workbook(io.BytesIO(data))
+  parts, total = [], 0
+  for sheet in book.worksheets:
+    count = sum(c.data_type == "f" for row in sheet.iter_rows() for c in row)
+    total += count
+    parts.append(
+        f"'{sheet.title}' ({sheet.max_row} rows x {sheet.max_column} columns,"
+        f" {count} formulas)"
+    )
+  text = "sheets: " + ", ".join(parts)
+  if total:
+    text += ". Its formulas show no results until it is recalculated and saved"
+  return text
 
 
 def _xl_value(value: Any) -> Any:

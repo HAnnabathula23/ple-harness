@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import ast
 import contextlib
+import csv
 import io
 import json
 import posixpath
@@ -155,8 +156,60 @@ def _saved_values(
   return out
 
 
-def _open_office(kind: str, data: bytes) -> list[str]:
-  """Opens an Office file with its library; returns warnings."""
+def _uneven(data: bytes, tabs: bool) -> list[str]:
+  """Finds rows of a CSV file that do not fit the header above them.
+
+  Blank lines separate tables. A table whose first line has one field starts
+  with a title and is left alone.
+  """
+  text = engtools.plain(data)
+  head = text.lstrip("\r\n").split("\n", 1)[0]
+  comma = "\t" if tabs else max(",;\t|", key=head.count)
+  reader = csv.reader(io.StringIO(text), delimiter=comma)
+  width, wrong, quoted = 0, [], []
+  try:
+    for row in reader:
+      if not any(cell.strip() for cell in row):
+        width = 0
+        continue
+      quoted += [
+          (reader.line_num, cell)
+          for cell in row
+          if re.fullmatch(r'\s+".*"\s*', cell, re.S)
+      ]
+      if not width:
+        width = len(row)
+      elif width > 1 and len(row) != width:
+        wrong.append((reader.line_num, len(row), width))
+  except csv.Error as exc:
+    return [f"a CSV reader stops at line {reader.line_num}: {exc}"]
+  out = []
+  if wrong:
+    line, count, width = wrong[0]
+    out.append(
+        f"{len(wrong)} row(s) do not have as many fields as the header, e.g."
+        f" line {line} has {count} instead of {width}: put quotation marks"
+        f" around values that hold a {comma!r}"
+    )
+  if quoted:
+    line, cell = quoted[0]
+    out.append(
+        f"{len(quoted)} value(s) keep their quotation marks, e.g."
+        f" {cell[:40]!r} in line {line}: no space may stand before the opening"
+        " mark"
+    )
+  return out
+
+
+def _open_office(kind: str, data: bytes, formulas: bool = False) -> list[str]:
+  """Opens an Office file with its library; returns warnings.
+
+  Args:
+    kind: Its extension.
+    data: The file's bytes.
+    formulas: Whether the task speaks of formulas, so that a workbook without
+      any deserves a warning.
+  """
   if kind == ".docx":
     import docx  # pylint: disable=g-import-not-at-top
 
@@ -184,7 +237,7 @@ def _open_office(kind: str, data: bytes) -> list[str]:
       for sheet in book.worksheets
   }
   saved = _saved_values(data, held)
-  cells = unsaved = 0
+  cells = unsaved = live = numbers = 0
   errors: list[str] = []
   texts: list[str] = []
   invalid: list[str] = []
@@ -194,6 +247,8 @@ def _open_office(kind: str, data: bytes) -> list[str]:
         continue
       cells += 1
       formula = cell.data_type == "f"
+      live += formula
+      numbers += cell.data_type == "n"
       value = (
           saved.get((title, cell.row, cell.column)) if formula else cell.value
       )
@@ -225,8 +280,15 @@ def _open_office(kind: str, data: bytes) -> list[str]:
   if unsaved:
     out.append(
         f"{unsaved} formula cells have no saved value, so a reader that does"
-        " not recalculate sees them empty: recalculate and save the workbook"
-        " (e.g. with LibreOffice), or write the computed values"
+        " not recalculate sees them empty: keep the formulas, and recalculate"
+        " and save the workbook (soffice --headless --convert-to xlsx --outdir"
+        " DIR FILE), or write each result with its formula (XlsxWriter:"
+        " write_formula(cell, formula, format, value))"
+    )
+  if formulas and numbers and not live:
+    out.append(
+        "the workbook has no formulas, only values; the task speaks of formulas,"
+        " so check whether it needs them here"
     )
   if errors:
     out.append("formula errors: " + ", ".join(errors[:5]))
@@ -238,7 +300,9 @@ ZIP_FILES = 40
 ZIP_BYTES = 60_000_000
 
 
-def _check_members(archive: zipfile.ZipFile) -> tuple[list[str], list[str]]:
+def _check_members(
+    archive: zipfile.ZipFile, formulas: bool
+) -> tuple[list[str], list[str]]:
   """Checks the files inside an archive like files on disk."""
   broken: list[str] = []
   notes: list[str] = []
@@ -247,14 +311,16 @@ def _check_members(archive: zipfile.ZipFile) -> tuple[list[str], list[str]]:
     room -= info.file_size
     if room < 0:
       break
-    bad, more = check_file(info.filename, archive.read(info), members=False)
+    bad, more = check_file(
+        info.filename, archive.read(info), members=False, formulas=formulas
+    )
     broken += [f"its {info.filename} {text}" for text in bad]
     notes += [f"in its {info.filename}: {text}" for text in more]
   return broken, notes
 
 
 def check_file(
-    name: str, data: bytes, members: bool = True
+    name: str, data: bytes, members: bool = True, formulas: bool = False
 ) -> tuple[list[str], list[str]]:
   """Checks one produced file.
 
@@ -262,6 +328,7 @@ def check_file(
     name: The file's path; its extension says what it should be.
     data: The file's bytes.
     members: Whether to check the files inside a zip archive as well.
+    formulas: Whether the task speaks of formulas in a workbook.
 
   Returns:
     (broken, warnings): reasons it cannot be used as a file of its type, and
@@ -292,11 +359,13 @@ def check_file(
         if not any(not i.is_dir() for i in z.infolist()):
           broken.append("holds no files")
         if members and not broken:
-          broken, notes = _check_members(z)
+          broken, notes = _check_members(z, formulas)
     elif kind == ".dxf":
       broken, notes = cadtools.dxf_problems(data)
     elif kind in OFFICE_EXT:
-      notes += _open_office(kind, data)
+      notes += _open_office(kind, data, formulas)
+    elif kind in (".csv", ".tsv"):
+      notes += _uneven(data, kind == ".tsv")
     elif kind == ".pdf":
       import pypdfium2 as pdfium  # pylint: disable=g-import-not-at-top
 

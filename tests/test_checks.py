@@ -114,6 +114,40 @@ def test_workbook_notes():
   assert any("numbers as text" in n for n in notes), notes
 
 
+def test_workbook_without_formulas():
+  values = engtools.sheets_to_xlsx([["Head", 21.2], ["Flow", 52]])
+  live = engtools.sheets_to_xlsx([["Head", 21.2], ["Twice", "=B1*2"]])
+  words = engtools.sheets_to_xlsx([["Item", "Note"], ["Pump", "ok"]])
+  for data, asked, expected in [
+      (values, True, True), (values, False, False), (live, True, False),
+      (words, True, False)]:
+    _, notes = checks.check_file("/o/calc.xlsx", data, True, asked)
+    assert any("has no formulas" in n for n in notes) == expected, notes
+  _, notes = checks.check_file(
+      "/o/s.zip", archive(calc_dot_xlsx=values), True, True)
+  assert len(notes) == 1 and "has no formulas" in notes[0], notes
+
+
+def test_uneven_csv():
+  rows, marks = "as many fields as the header", "keep their quotation marks"
+  for text, *expected in [
+      ("no,b,c\n1,x, y,z\n2,\"a, b\",c\n", rows),
+      ("no;b;c\n1;x,y;z\n",),
+      ("a,b,c\n1,2\n", rows),
+      ("a,b\n\"x\ny\",2\n3,4,5\n", rows),
+      ('a,b,c\n1,"x", "y"\n', marks),
+      ("Title\nno,b\n1,2,3\n",),  # a title above the table
+      ("a,b\n1,2\n\nc,d,e\n1,2,3\n",),  # two tables
+      ("a\n1\n2\n",),
+      ("point,level_m\r\nMH-1,18.25\r\n",),
+  ]:
+    broken, notes = checks.check_file("/o/log.csv", text.encode())
+    assert not broken and len(notes) == len(expected), (text, notes)
+    assert all(e in n for e, n in zip(expected, notes)), (text, notes)
+  _, notes = checks.check_file("/o/log.tsv", b"a\tb\n1\t2\t3\n")
+  assert len(notes) == 1 and rows in notes[0], notes
+
+
 def test_zip_drift():
   data = archive(calc_dot_py=b"old", out__r_dot_json=b"{}")
   crcs = {"/o/calc.py": checks.crc(b"new"), "/o/r.json": checks.crc(b"{}")}
@@ -201,7 +235,7 @@ class FakeSession:
 
   async def read_result(self, path):
     if path not in self.files:
-      return {"ok": False, "error": f"no file {path}"}
+      return {"ok": False, "error": f"No such file or directory: {path}"}
     data = self.files[path]
     return {"ok": True, "size": len(data), "truncated": False,
             "content_b64": __import__("base64").b64encode(data).decode()}
@@ -271,6 +305,44 @@ def test_coverage_and_token_cap():
   assert not agent.over_budget()
   agent.totals["input"] = harness.TASK_TOKEN_CAP
   assert agent.over_budget()
+
+
+def test_what_counts_as_reading():
+  """A list of the files is not a look into them, but a script is."""
+  names = "- plan.pdf\n- memo.docx"
+  for name, args, read_it in [
+      ("write_file", {"path": "/tmp/files.md", "content": names}, False),
+      ("write_file", {"path": "/tmp/r.py", "content": "open('plan.pdf')"}, True),
+      ("write_office", {"path": "/o/a.docx", "content": names}, False),
+      ("notes", {"action": "add", "text": names}, False),
+      ("bash", {"command": f"cat > /tmp/n.md << 'EOF'\n{names}\nEOF\nls"}, False),
+      ("bash", {"command": f"cat << EOF >> /tmp/n.txt\n{names}\nEOF"}, False),
+      ("bash", {"command": "cat > r.py << 'EOF'\nopen('plan.pdf')\nEOF"}, True),
+      ("bash", {"command": "python3 << 'EOF'\nopen('plan.pdf')\nEOF"}, True),
+      ("bash", {"command": "cat > n.md << EOF\nx\nEOF\npdftotext plan.pdf"}, True),
+      ("read_document", {"path": "in/plan.pdf"}, True),
+  ]:
+    assert ("plan.pdf" in json.dumps(harness.reads(name, args))) == read_it, args
+
+
+def test_near_names():
+  async def run():
+    agent = harness.Agent(FakeSession({}))
+    agent.inventory = [(9, "/app/survey/2025-10_first_survey.csv"),
+                       (9, "/app/basis/old/criteria_rev2.docx"),
+                       (9, "/app/basis/criteria_rev3.docx")]
+    for path, found in [
+        ("/app/survey/2025-10-first_survey.csv",
+         "/app/survey/2025-10_first_survey.csv"),
+        ("/app/basis/criteria_rev2.docx",
+         "/app/basis/old/criteria_rev2.docx, /app/basis/criteria_rev3.docx"),
+        ("/app/other.txt", ""),
+    ]:
+      text = await agent.run_tool("read_document", {"path": path})
+      assert text.startswith("error: ") and "No such file" in text, text
+      assert text.endswith(f" (similar: {found})" if found else path), text
+    await harness.READER.close()
+  asyncio.run(run())
 
 
 def test_absent_names():

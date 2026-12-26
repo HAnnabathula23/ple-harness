@@ -1096,6 +1096,35 @@ NAME_RE = re.compile(
 )
 
 
+# a text that a shell command writes: cat > notes.md << 'EOF' ... EOF
+WRITTEN = re.compile(
+    r"\bcat\s*(?:>>?\s*(?P<to>\S+)\s*)?<<-?\s*(?P<q>['\"]?)(?P<end>\w+)(?P=q)"
+    r"(?:\s*>>?\s*(?P<into>\S+))?[^\n]*\n.*?\n\s*(?P=end)\b",
+    re.S,
+)
+PLAIN_EXT = {".md", ".txt", ".csv", ".json", ".html", ".docx", ".xlsx"}
+
+
+def reads(name: str, args: dict[str, Any]) -> dict[str, Any]:
+  """Returns the part of a tool call by which the agent may have read a file.
+
+  A text it writes can name a file it never opened, for instance in a list of
+  the project's files. A script it writes opens the files it names.
+  """
+  if name == "notes":
+    return {}
+  if name in ("write_file", "edit_file", "write_office"):
+    path = str(args.get("path"))
+    return {"path": path} if engtools.ext(path) in PLAIN_EXT else args
+  if name == "bash":
+    return {"command": WRITTEN.sub(
+        lambda m: "" if engtools.ext(m["to"] or m["into"] or "") in PLAIN_EXT
+        else m[0],
+        str(args.get("command")),
+    )}
+  return args
+
+
 def retry_after(error: BaseException) -> float:
   """Returns the seconds a failed response's Retry-After header asks for, or 0.
 
@@ -2730,9 +2759,18 @@ changed "$(pwd)" {roots}
         )
         + f"\n\nThe engineer's summary:\n{summary}"
     )
+    skipped = set(self.unopened(files))
     record = (
-        "\n\nProject files:\n"
-        + "\n".join(p for _, p in self.inventory[:300])
+        "\n\nProject files"
+        + (
+            " (look into those that the engineer did not open by name, if they"
+            " could change a requirement or a result)" * bool(skipped)
+        )
+        + ":\n"
+        + "\n".join(
+            p + " (not opened by name)" * (p in skipped)
+            for _, p in self.inventory[:300]
+        )
         + (
             "\n\nWhat the applications held at the start:\n"
             + "\n".join(self.app_heads)
@@ -3280,6 +3318,7 @@ changed "$(pwd)" {roots}
     archives: dict[str, bytes] = {}
     good: list[str] = []
     end = time.monotonic() + CHECK_SEC
+    formulas = bool(re.search(r"\bformulas?\b", self.session.instruction, re.I))
     self.packed = set()
     files = self.delivered(files)
     # what gets delivered first
@@ -3296,7 +3335,7 @@ changed "$(pwd)" {roots}
         continue
       unsure = False
       try:
-        bad, more = await convert(checks.check_file, path, data)
+        bad, more = await convert(checks.check_file, path, data, True, formulas)
       except ValueError as exc:  # no verdict: neither broken nor good
         bad, more, unsure = [], [f"could not be checked: {exc}"], True
       if engtools.ext(path) == ".zip":
@@ -3467,8 +3506,8 @@ changed "$(pwd)" {roots}
       await self.session.write_file(path, packed.getvalue())
       await self.session.log(f"packed {len(inside)} file(s) as {path}")
 
-  def coverage(self, changed: list[str]) -> str:
-    """Lists project files and task applications the agent never used."""
+  def unopened(self, changed: list[str]) -> list[str]:
+    """Returns the project files that no tool call of the agent named."""
     skip = set(changed)
     items = []
     for size, path in self.inventory:
@@ -3480,6 +3519,11 @@ changed "$(pwd)" {roots}
       if name in self.touched or f"*{kind}" in self.touched.lower():
         continue
       items.append(path)
+    return items
+
+  def coverage(self, changed: list[str]) -> str:
+    """Lists project files and task applications the agent never used."""
+    items = self.unopened(changed)
     lines = [f"- {p}" for p in items[:40]]
     if len(items) > 40:
       lines.append(f"- ... and {len(items) - 40} more files")
@@ -3679,7 +3723,10 @@ changed "$(pwd)" {roots}
     else:
       return "error: write_office writes .docx or .xlsx files"
     size = await self.session.write_file(self.path(path), data)
-    return f"{path} now holds {size} bytes ({kind[1:]})"
+    text = f"{path} now holds {size} bytes ({kind[1:]})"
+    if kind == ".xlsx":
+      text += "; " + await convert(engtools.sheets_summary, data)
+    return text
 
   def note(self, action: str, text: str = "") -> str:
     if action == "set":
@@ -4962,7 +5009,7 @@ changed "$(pwd)" {roots}
         f"{'audit: ' if audit else ''}{name} {json.dumps(args)[:400]}"
     )
     if not audit:
-      self.touched += json.dumps(args, ensure_ascii=False) + "\n"
+      self.touched += json.dumps(reads(name, args), ensure_ascii=False) + "\n"
     try:
       if name == "mcp_call":
         name, args = str(args.get("tool", "")), args.get("arguments") or {}
@@ -5013,10 +5060,21 @@ changed "$(pwd)" {roots}
     except taskbridge.Cancelled:
       raise
     except taskbridge.TaskError as exc:
-      return f"error: {exc}"
+      return f"error: {exc}" + self.near(args.get("path"), str(exc))
     # whatever a tool raises is an answer to the model, not the task's end
     except Exception as exc:  # pylint: disable=broad-exception-caught
       return f"error: {type(exc).__name__}: {exc}"
+
+  def near(self, path: Any, error: str) -> str:
+    """Names project files that a path which does not exist may have meant."""
+    if not isinstance(path, str) or "No such file" not in error:
+      return ""
+    names: dict[str, list[str]] = {}
+    for _, known in self.inventory:
+      names.setdefault(posixpath.basename(known), []).append(known)
+    like = difflib.get_close_matches(posixpath.basename(path), names, 3, 0.8)
+    found = [p for name in like for p in names[name]][:5]
+    return f" (similar: {self.here(', '.join(found))})" if found else ""
 
   def path(self, path: str) -> str:
     """Resolves `path` relative to `self.session.workdir` if not absolute.

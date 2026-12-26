@@ -109,6 +109,26 @@ def test_xlsx_roundtrip():
   assert "1\t" in engtools.to_text("x.xlsx", csv_data) or "2\t1\t2" in engtools.to_text("x.xlsx", csv_data)
 
 
+def test_xlsx_from_broken_text():
+  # a bracket is missing between the sheets
+  text = ('{"sheets": [{"name": "A", "rows": [["a", "=B2/2"], ["b", 2]],'
+          ' {"name": "B", "rows": []}]}')
+  for spec, reason in [
+      (text, "not valid JSON"), ({"sheets": [{"rows": ["ab"]}]}, "list of cells")]:
+    try:
+      engtools.sheets_to_xlsx(spec)
+    except ValueError as exc:
+      assert "nothing was written" in str(exc) and reason in str(exc), exc
+    else:
+      raise AssertionError(f"accepted: {spec}")
+  data = engtools.sheets_to_xlsx(
+      {"sheets": [{"name": "A", "rows": [["a", 1], ["b", "=B1*2"]]},
+                  {"name": "B", "rows": [[1, 2, 3]]}]})
+  assert engtools.sheets_summary(data).startswith(
+      "sheets: 'A' (2 rows x 2 columns, 1 formulas), 'B' (1 rows x 3 columns, 0"
+      " formulas). Its formulas show no results until")
+
+
 def test_pptx_eml_text():
   import pptx
   pres = pptx.Presentation()
