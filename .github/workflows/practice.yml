@@ -27,7 +27,7 @@ on:
         default: play
       tasks:
         description: Practice tasks (see tests/practice)
-        default: lift_permit rooftop_unit anchors pipes floor_plan
+        default: lift_permit rooftop_unit anchors cylinders pipes floor_plan
       configs:
         description: Configurations, by name or as SWITCH=0,SWITCH=0
         default: full

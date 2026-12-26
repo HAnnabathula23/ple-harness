@@ -17,7 +17,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import run_audits  # noqa: E402
 import run_practice  # noqa: E402
-from practice import anchors, floor_plan, lift_permit, pipes, rooftop_unit, world  # noqa: E402
+from practice import (  # noqa: E402
+    anchors, cylinders, floor_plan, lift_permit, pipes, rooftop_unit, world)
 from practice.recorder import spoken  # noqa: E402
 
 
@@ -52,12 +53,12 @@ def failed(task, *missed: str, extra=None) -> list[str]:
 
 
 def test_right_work_gets_full_marks():
-  for task in (anchors, pipes, floor_plan, rooftop_unit, lift_permit):
+  for task in (anchors, pipes, floor_plan, cylinders, rooftop_unit, lift_permit):
     assert not failed(task), (task.__name__, failed(task))
 
 
 def test_every_missed_change_costs_marks():
-  for task in (anchors, pipes, floor_plan, rooftop_unit, lift_permit):
+  for task in (anchors, pipes, floor_plan, cylinders, rooftop_unit, lift_permit):
     for change in task.CHANGES:
       assert failed(task, change), (task.__name__, change)
   assert "!no anchor too small" in failed(anchors, "concrete")

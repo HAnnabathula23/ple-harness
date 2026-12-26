@@ -35,7 +35,7 @@ from evaluator import ROOT, Box  # noqa: E402
 from practice.recorder import Recorder  # noqa: E402
 from practice.world import World  # noqa: E402
 
-TASKS = ("lift_permit", "rooftop_unit", "anchors", "pipes", "floor_plan")
+TASKS = ("lift_permit", "rooftop_unit", "anchors", "cylinders", "pipes", "floor_plan")
 # the harness's own features off: what is left is the kit's sample agent with
 # our budgets and retries
 BASE = "ENG_PROMPT=0,PROBE=0,DOC_TOOLS=0,VERIFY_ROUNDS=0,REVIEWER=0,FILE_CHECKS=0,SWEEP=0,APP_SURVEY=0,DRAFT_AT=0"
