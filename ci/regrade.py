@@ -31,7 +31,8 @@ def route(model: str) -> str:
   return "google-cloud" if model in SPONSORED else "openai-compatible"
 
 
-def main(run: pathlib.Path, entry: str, task: str, model: str) -> None:
+def newest_trial(run: pathlib.Path, task: str) -> pathlib.Path:
+  """The folder of the harness's last attempt at a task that left something."""
   trials = [
       t
       for t in sorted(run.glob(f"attempt*/jobs/dev/{task}__*"))
@@ -40,7 +41,11 @@ def main(run: pathlib.Path, entry: str, task: str, model: str) -> None:
   ]
   if not trials:
     sys.exit(f"{run} holds no deliverables of {task}")
-  trial = trials[-1]
+  return trials[-1]
+
+
+def main(run: pathlib.Path, entry: str, task: str, model: str) -> None:
+  trial = newest_trial(run, task)
   try:
     saved = json.loads((run / "results.json").read_text())
   except FileNotFoundError:

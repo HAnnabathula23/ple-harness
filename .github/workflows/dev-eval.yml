@@ -35,7 +35,8 @@
 #
 # With regrade = the id of an earlier run, the harness does not run: what it
 # delivered then is graded again, for instance because the judge had run out of
-# time. The judge answers without thinking first (ci/judge.py).
+# time. The judge answers without thinking first (ci/judge.py). With spoil, every
+# value in that work is changed first, to see whether the judge notices.
 name: dev-eval
 
 on:
@@ -64,6 +65,10 @@ on:
       regrade:
         description: Id of an earlier run to grade again (empty = run the harness)
         default: ""
+      spoil:
+        description: "To test the judge: change every value in that run's work first (ci/spoil.py)"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -242,6 +247,7 @@ jobs:
           MODEL: ${{ inputs.model }}
           QUANT: ${{ inputs.quant }}
           OVERRIDES: ${{ inputs.env }}
+          SPOIL: ${{ inputs.spoil }}
         run: |
           # these models are fast, so they keep most of the committed settings.
           # The rest of the 355 minutes is for building the task's images and for
@@ -258,7 +264,7 @@ jobs:
           jq -n --arg label "$LABEL" --arg tasks "$SPEC" --arg model "$MODEL" \
             --arg quant "$QUANT" --arg limits "$DEV_ENV" \
             --arg env "$OVERRIDES" --arg commit "$GITHUB_SHA" \
-            --arg cpu "$(lscpu | sed -n 's/^Model name: *//p')" \
+            --arg cpu "$(lscpu | sed -n 's/^Model name: *//p')" --arg spoil "$SPOIL" \
             '$ARGS.named' > settings.json
 
       - name: Fetch what the earlier run delivered
@@ -268,6 +274,7 @@ jobs:
           RESULTS_PASSPHRASE: ${{ secrets.RESULTS_PASSPHRASE }}
           TASK: ${{ matrix.task }}
           MODEL: ${{ inputs.model }}
+          SPOIL: ${{ inputs.spoil }}
         run: |
           gh run download "$REGRADE" -R "$GITHUB_REPOSITORY" \
             --pattern "*-$TASK" --dir earlier
@@ -277,6 +284,9 @@ jobs:
             | tar -xzf - -C run
           rm -r earlier
           python3 entry/ci/regrade.py run "$PWD/entry" "$TASK" "$MODEL"
+          if [ "$SPOIL" = true ]; then
+            uv run --no-project --with python-docx python entry/ci/spoil.py run "$TASK"
+          fi
 
       - name: Run the task (output goes to the encrypted bundle only)
         env:
