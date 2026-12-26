@@ -37,7 +37,8 @@ ple-harness additions (each can be switched off for ablations):
   tools; `view_pages` too when `VISION` is on (default: Claude and Gemini).
 - `VERIFY_ROUNDS` (default `1`): when the model first says it is done, the
   harness checks the paths the task names and asks it to verify and fix its
-  work this many times before accepting the answer.
+  work this many times before accepting the answer. It skips this with less
+  than `VERIFY_MIN_SEC` (default `600`) to spare.
 - `REVIEWER` (default `0`): in the first verification round, a fresh model
   conversation that sees the task and the produced files lists defects. With
   `AUDIT_TURNS` (default `12`, `0` for a single call) it can also read and
@@ -104,7 +105,7 @@ SWEEP = DOC_TOOLS and PROBE and _flag("SWEEP", True)
 WRAP_TURNS = 12
 # verification is skipped when less than this much time is left beyond the
 # finish margin
-VERIFY_MIN_SEC = 600
+VERIFY_MIN_SEC = int(os.environ.get("VERIFY_MIN_SEC", "600") or 0)
 # image messages kept in the conversation (older ones become a note)
 IMAGE_KEEP = 3
 # a rough token cost of one page image, for context accounting
@@ -1308,6 +1309,8 @@ class Agent:
     self.epoch: int | None = None  # the task container's clock at the start
     self.named = named_paths(session.instruction)
     self.turns = 0
+    # whether session.final_message holds a finished answer
+    self.answered = False
     self.verified = 0
     self.wrap_turns: int | None = None  # turns since a soft budget ran out
     self.totals = {"input": 0, "cached": 0, "output": 0, "calls": 0}
@@ -1412,8 +1415,12 @@ class Agent:
         # message with null content and no tool calls.
         self.messages.append(reply.message())
       text = visible(head + reply.text)
-      if text:
+      finished = not reply.calls and reply.finish != "length"
+      if text and (finished or not self.answered):
+        # a remark beside a tool call, or half an answer, does not replace a
+        # finished one: it is what the graders read if time runs out
         self.session.final_message = text
+        self.answered = finished
       if not reply.calls:
         if visible(reply.text) and reply.finish == "length":
           # cut off at the output limit: ask for the rest, and reset the
@@ -2117,6 +2124,7 @@ done | sort -u | head -n 300
     Returns:
       The final summary text, falling back to `self.session.final_message`.
     """
+    await self.session.log(f"stopping: {why}")
     self.messages.append({
         "role": "user",
         "content": (
@@ -2547,7 +2555,8 @@ done | sort -u | head -n 300
     """Streams a single chat completion call up to `reserve` seconds before end.
 
     If `head` is provided and the stream is cut off or cancelled, updates
-    `self.session.final_message` with `visible(head + reply.text)`.
+    `self.session.final_message` with `visible(head + reply.text)`, unless it
+    already holds a finished answer.
 
     Args:
       messages: Conversation message list to send.
@@ -2601,7 +2610,7 @@ done | sort -u | head -n 300
     try:
       await asyncio.wait_for(read(), None if left is None else left - reserve)
     except (asyncio.TimeoutError, asyncio.CancelledError) as exc:
-      if head is not None:
+      if head is not None and not self.answered:
         self.session.final_message = (
             visible(head + reply.text) or self.session.final_message
         )

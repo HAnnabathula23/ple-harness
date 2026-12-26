@@ -7,7 +7,8 @@ Scripted mode (default) also starts a scripted OpenAI-compatible model server
 and checks the flow the harness adds on top of custom-openai: workspace probe,
 the sweep for superseded requirements, document tools and search, page images,
 the verification round with its file checks, the auditor, the final file gate
-and a rate-limit retry.
+and a rate-limit retry. A second, 16-second task has a model that stops
+answering during its repairs: the answer it had finished must still arrive.
 
 Live mode (--live) points the harness at a real OpenAI-compatible endpoint (a
 free API tier works) and gives it a small synthetic footing check, written for
@@ -53,6 +54,9 @@ SEEN: list[dict] = []  # requests the fake model received
 RATE_LIMITED: list[bool] = []  # set once the fake model has answered 429
 MAP = re.compile(r"(?<![\w./-])/(app|tmp)(?=/|\b)")
 LIVE = "--live" in sys.argv
+STALL_TASK = "Size footing F1 and write its width to /app/output/width.json."
+STALL_ANSWER = "The footing is 3.3 m wide: see /app/output/width.json."
+OVER = threading.Event()  # set at the end, so that stalled replies stop
 
 
 def local(path: str) -> str:
@@ -160,6 +164,15 @@ def script(req: dict) -> tuple[str, list[dict]]:
           " 1.0 in allowable: acceptable)."), []
 
 
+def stalling(req: dict) -> tuple[str, list[dict]] | None:
+  """The second task's model. None: a reply that starts and never ends."""
+  k = sum(1 for m in req["messages"] if m["role"] == "assistant")
+  if k == 0:
+    return "Sizing it.", [call("write_file", path="/app/output/width.json",
+                               content='{"width_m": 3.3}')]
+  return (STALL_ANSWER, []) if k == 1 else None
+
+
 class ModelHandler(http.server.BaseHTTPRequestHandler):
 
   def log_message(self, *args):
@@ -177,12 +190,18 @@ class ModelHandler(http.server.BaseHTTPRequestHandler):
       self.end_headers()
       self.wfile.write(data.encode())
       return
-    SEEN.append(body)
-    try:
-      text, calls = script(body)
-    except AssertionError as exc:
-      text, calls = f"ASSERTION FAILED: {exc}", []
-      SEEN.append({"assertion": str(exc)})
+    stall = False
+    if STALL_TASK in str(body["messages"][1]["content"]):
+      reply = stalling(body)
+      stall = reply is None
+      text, calls = reply or ("Let me first fix the", [])
+    else:
+      SEEN.append(body)
+      try:
+        text, calls = script(body)
+      except AssertionError as exc:
+        text, calls = f"ASSERTION FAILED: {exc}", []
+        SEEN.append({"assertion": str(exc)})
     self.send_response(200)
     self.send_header("Content-Type", "text/event-stream")
     self.end_headers()
@@ -199,6 +218,9 @@ class ModelHandler(http.server.BaseHTTPRequestHandler):
 
     if text:
       chunk({"role": "assistant", "content": text})
+    if stall:
+      OVER.wait(60)
+      return
     for i, c in enumerate(calls):
       chunk({"tool_calls": [{"index": i, "id": f"call_{len(SEEN)}_{i}",
                              "type": "function", "function": c}]})
@@ -211,15 +233,13 @@ class ModelHandler(http.server.BaseHTTPRequestHandler):
 # --- the mock evaluator ----------------------------------------------------------
 
 
-async def evaluate(port: int, instruction: str) -> dict:
+async def evaluate(port: int, instruction: str, limit: int) -> dict:
   log, usage = [], []
   async with websockets.connect(f"ws://127.0.0.1:{port}", max_size=2**24) as ws:
     await ws.send(json.dumps({
         "type": "task", "protocol": 1, "session": "mock",
         "instruction": instruction, "workdir": "/app",
-        # a slow model needs time for its verification round too
-        "limits": {"agent_timeout_sec": 7200 if LIVE else 3600,
-                   "exec_timeout_sec": 600,
+        "limits": {"agent_timeout_sec": limit, "exec_timeout_sec": 600,
                    "max_output_bytes": 100000, "max_write_bytes": 10000000},
         "mcp_servers": [],
     }))
@@ -341,12 +361,28 @@ def text_of(path: str) -> str:
     return f"(unreadable: {exc})"
 
 
+def run_task(env: dict[str, str], instruction: str, limit: int) -> dict:
+  """Starts the harness, has it do one task, and stops it."""
+  port = free_port()
+  harness = subprocess.Popen([sys.executable, os.path.join(ROOT, "serve.py")],
+                             env={**env, "PORT": str(port)}, cwd=ROOT)
+  try:
+    for _ in range(100):
+      try:
+        socket.create_connection(("127.0.0.1", port), 0.2).close()
+        break
+      except OSError:
+        time.sleep(0.1)
+    return asyncio.run(evaluate(port, instruction, limit))
+  finally:
+    harness.terminate()
+
+
 def main() -> int:
   for d in ("/app/files", "/app/output", "/tmp", "/home"):
     os.makedirs(local(d), exist_ok=True)
-  harness_port = free_port()
-  env = {**os.environ, "PORT": str(harness_port)}
-  server = None
+  env = dict(os.environ)
+  server, late = None, {}
   if LIVE:
     try:
       model = os.environ["LIVE_MODEL"]
@@ -375,19 +411,15 @@ def main() -> int:
                    " /app/files/plan.pdf and write the memo to"
                    " /app/output/memo.docx and the value to"
                    " /app/output/result.json.")
-  harness = subprocess.Popen([sys.executable, os.path.join(ROOT, "serve.py")],
-                             env=env, cwd=ROOT)
   started = time.time()
   try:
-    for _ in range(100):
-      try:
-        socket.create_connection(("127.0.0.1", harness_port), 0.2).close()
-        break
-      except OSError:
-        time.sleep(0.1)
-    result = asyncio.run(evaluate(harness_port, instruction))
+    # a slow live model needs time for its verification round too
+    result = run_task(env, instruction, 7200 if LIVE else 3600)
+    if not LIVE:
+      late = run_task({**env, "REVIEWER": "0", "VERIFY_MIN_SEC": "2"},
+                      STALL_TASK, 16)
   finally:
-    harness.terminate()
+    OVER.set()
     if server:
       server.shutdown()
   end = result["end"] or {}
@@ -396,6 +428,7 @@ def main() -> int:
   print(f"minutes: {(time.time() - started) / 60:.1f}")
   if not LIVE:
     print("log:", *log, sep="\n  ")
+    print("log of the task that runs out of time:", *late["log"], sep="\n  ")
   if LIVE:
     memo = text_of("/app/output/F1_bearing_memo.docx")
     answer = str(end.get("final_message")) + "\n" + memo
@@ -440,6 +473,10 @@ def main() -> int:
             line.startswith("file gate:") for line in log) == 1,
         "the broken file was fixed": json.load(
             open(local("/app/output/result.json"))) == {"settlement_in": 0.82},
+        "time ran out during repairs: the finished answer arrived": (
+            (late["end"] or {}).get("final_message") == STALL_ANSWER
+            and any(x.startswith("verification round 1:") for x in late["log"])
+            and "stopping: Time is almost up." in late["log"]),
         "rate limit (429) retried": any(
             "model call failed" in line and "429" in line for line in log),
         "usage totals logged": any(line.startswith("usage totals")
