@@ -171,6 +171,32 @@ def test_index():
   assert "/d/l.xlsx [sheet 'Loads']" in index.search("1250")
 
 
+def test_phrases_over_a_line_end():
+  text = ("--- page 1 ---\nUse Type V cement in\nlieu of Type II. The allowable\n"
+          "bearing pressure is 150 kPa. Bearing pressure\n"
+          "--- page 2 ---\nis given in Table 2. In lieu\n")
+  index = checks.DocIndex()
+  index.add("/d/spec.pdf", text)
+  assert index.search(checks.CHANGE) == (
+      "/d/spec.pdf [page 1]: Use Type V cement in lieu of Type II. The allowable")
+  assert index.search("allowable bearing pressure") == (
+      "/d/spec.pdf [page 1]: lieu of Type II. The allowable bearing pressure is 150 kPa."
+      " Bearing pressure")
+  # a line that has all of it comes once, and nothing runs over the end of a page
+  assert index.search("bearing pressure") == (
+      "/d/spec.pdf [page 1]: bearing pressure is 150 kPa. Bearing pressure")
+  assert not index.search("bearing pressure is given")
+  # a line of a Word file or a sheet is a paragraph or a row of its own
+  index = checks.DocIndex()
+  index.add("/d/spec.docx", text)
+  assert not index.search("allowable bearing") and not index.search(checks.CHANGE)
+  # stamps, and a watermark on a line of its own
+  index.add("/d/a.pdf", "Pump P-2\nVOID\n[in stamps, signature boxes or fields: FOR INFORMATION ONLY]\n"
+            "The void ratio is 0.6\n[in stamps, signature boxes or fields: J. Hall, PE]\n")
+  assert index.search(checks.CHANGE).splitlines() == [
+      "/d/a.pdf: VOID", "/d/a.pdf: [in stamps, signature boxes or fields: FOR INFORMATION ONLY]"]
+
+
 def make_ifc(path: str) -> None:
   """A pipe through a wall, and two pipes that only touch it or each other."""
   import ifcopenshell.api as api

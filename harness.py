@@ -1051,7 +1051,8 @@ SEARCH_TOOL = tool(
         "type": "string",
         "description": (
             "Words or a regular expression, matched ignoring case within a"
-            " line, e.g. 'allowable bearing|bearing pressure'."
+            " line, or in a PDF, an e-mail and plain text also over a line's"
+            " end, e.g. 'allowable bearing|bearing pressure'."
         ),
     },
 )

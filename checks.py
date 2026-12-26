@@ -64,12 +64,17 @@ CHANGE = re.compile(
     r"|\bno longer (?:valid|applies|applicable|required|acceptable)\b"
     r"|\b(?:revised|changed|increased|reduced|amended) (?:to|from)\b"
     r"|\bdo not use\b|\bnot for construction\b"
+    # a stamp or a watermark
+    r"|^\W*(?:void|cancelled|obsolete)\W*$|^\[in stamps.*\b(?:void|cancelled"
+    r"|obsolete|preliminary|draft|rejected|resubmit|revise|on hold|only)\b"
     # how engtools.to_text shows comments, markups and tracked changes
     r"|^\[(?:markup|comment on)\b|^- [^:]{1,60}, \d{4}-\d\d-\d\d\b|\{[+-]|~~",
     re.I,
 )
 # longest search with one pattern, in seconds
 SEARCH_SEC = 20
+# formats whose lines end with the page's width and not with the sentence
+WRAPPED = (".pdf", ".txt", ".eml", ".md")
 # how engtools.to_text marks where a page, slide or sheet starts
 SEGMENT = re.compile(
     r"^(?:--- ((?:page|slide) \d+) ---|=== (sheet '.*') \(.*\) ==="
@@ -500,6 +505,28 @@ class DocIndex:
         lines.append((place, " ".join(line.split())))
     self.docs[path] = lines
 
+  def hits(
+      self, path: str, query: re.Pattern[str]
+  ) -> list[tuple[str, str, re.Match[str]]]:
+    """One document's lines that match, and matches that run into the next line.
+
+    In a 200-page standard, one line at a time missed one in ten "in lieu of" and
+    one in five "seismic design category".
+    """
+    lines, out = self.docs[path], []
+    wrapped = path.lower().endswith(WRAPPED)
+    for n, (place, text) in enumerate(lines):
+      m = query.search(text)
+      if not m and wrapped and n + 1 < len(lines) and lines[n + 1][0] == place:
+        both = f"{text} {lines[n + 1][1]}"
+        m = query.search(both)
+        if m and not m.start() < len(text) < m.end() - 1:
+          m = None  # all of it is in the next line, whose turn comes
+        text = both
+      if m:
+        out.append((place, text, m))
+    return out
+
   def search(
       self, query: Any, limit: int = 60, per_file: int = 12, width: int = 300
   ) -> str:
@@ -524,10 +551,7 @@ class DocIndex:
         query = re.compile(re.escape(query), re.I)
     out, more = [], []
     with stopped_after(SEARCH_SEC):
-      found = {
-          path: [(p, t, m) for p, t in lines if (m := query.search(t))]
-          for path, lines in self.docs.items()
-      }
+      found = {path: self.hits(path, query) for path in self.docs}
     # with hits in many documents, fewer lines of each, so that more are shown
     per_file = min(
         per_file, max(2, limit // max(1, sum(map(bool, found.values()))))
