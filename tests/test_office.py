@@ -345,7 +345,7 @@ def test_pdf_markups():
     c.bookmarkPage(f"p{n}")
     if n in (1, 42):
       c.addOutlineEntry(f"Chapter {n}", f"p{n}", 0)
-    c.drawString(100, 700, f"Page {n}: the beam is W14x90 and the plate is 20 mm thick.")
+    c.drawString(100, 700, f"Page {n}: the beam is W14x90 and the plate is 20.5 mm thick.")
     c.drawString(100, 686, "The line below it says something else.")
     if n == 2:
       c.acroForm.textfield(name="Inspector", value="R. Adeyemi", x=100, y=500)
@@ -357,7 +357,7 @@ def test_pdf_markups():
   page = pdf[0]
   add_markup(pdf, page, raw.FPDF_ANNOT_STRIKEOUT, "W14x109", "W14x90", T="Dean",
              M="D:20260903101500Z")
-  add_markup(pdf, page, raw.FPDF_ANNOT_HIGHLIGHT, "", "20 mm")
+  add_markup(pdf, page, raw.FPDF_ANNOT_HIGHLIGHT, "", "is 20.5 mm")
   add_markup(pdf, page, raw.FPDF_ANNOT_FREETEXT, "See RFI 14\nbefore ordering")
   add_markup(pdf, page, raw.FPDF_ANNOT_SQUARE)
   add_markup(pdf, page, raw.FPDF_ANNOT_POPUP, "See RFI 14")
@@ -366,7 +366,7 @@ def test_pdf_markups():
   first = text[text.index("--- page 1 ---") : text.index("--- page 2 ---")]
   assert first[3:] == [
       '[markup, strike-out by Dean, 2026-09-03, on "W14x90": W14x109]',
-      '[markup, highlight, on "20 mm"]', "[markup, text: See RFI 14 before ordering]",
+      '[markup, highlight, on "is 20.5 mm"]', "[markup, text: See RFI 14 before ordering]",
       "[1 drawn markup(s) without text on this page: look at it with view_pages]"], first
   second = text[text.index("--- page 2 ---") : text.index("--- page 3 ---")]
   assert second[-1] == "[form field Inspector: R. Adeyemi]", second

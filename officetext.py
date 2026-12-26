@@ -867,17 +867,28 @@ def pdf_markups(page: Any, textpage: Any) -> list[str]:
         annot, key, ctypes.cast(buffer, ctypes.POINTER(c.FPDF_WCHAR)), size)
     return " ".join(buffer.raw[: size - 2].decode("utf-16-le", "replace").split())
 
+  middles: list[tuple[float, float]] = []  # of each character of the page
+
   def covered(annot: Any) -> str:
+    if not middles:
+      for n in range(textpage.count_chars()):
+        left, low, right, high = textpage.get_charbox(n)
+        middles.append(((left + right) / 2, (low + high) / 2))
     out = []
     for n in range(c.FPDFAnnot_CountAttachmentPoints(annot)):
       q = c.FS_QUADPOINTSF()
-      if c.FPDFAnnot_GetAttachmentPoints(annot, n, q):
-        xs, ys = (q.x1, q.x2, q.x3, q.x4), (q.y1, q.y2, q.y3, q.y4)
-        # a little less, or the lines above and below come along
-        trim = 0.2 * (max(ys) - min(ys))
-        out.append(textpage.get_text_bounded(
-            min(xs), min(ys) + trim, max(xs), max(ys) - trim))
-    return " ".join(" ".join(out).split())
+      if not c.FPDFAnnot_GetAttachmentPoints(annot, n, q):
+        continue
+      xs, ys = (q.x1, q.x2, q.x3, q.x4), (q.y1, q.y2, q.y3, q.y4)
+      last = -9
+      # by its middle, a character belongs to one line only, and a decimal point
+      # at the lower edge of the mark is not lost
+      for k, (x, y) in enumerate(middles):
+        if min(xs) <= x <= max(xs) and min(ys) <= y <= max(ys):
+          between = textpage.get_text_range(last + 1, k - last - 1) if last >= 0 and k > last + 1 else ""
+          out.append((" " if last < 0 or between else "") + textpage.get_text_range(k, 1))
+          last = k
+    return " ".join("".join(out).split())
 
   out, silent = [], 0
   for n in range(c.FPDFPage_GetAnnotCount(page.raw)):
