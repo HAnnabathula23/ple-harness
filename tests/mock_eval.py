@@ -66,17 +66,20 @@ def script(req: dict) -> tuple[str, list[dict]]:
   if "independent checking engineer" in messages[0]["content"]:
     names = {t["function"]["name"] for t in req["tools"]}
     assert names == {"read_file", "read_document", "search_documents",
-                     "bash"}, names
-    if messages[-1]["role"] == "user":
+                     "view_pages", "bash"}, names
+    assert "(view_pages)" in messages[0]["content"]
+    if len(messages) == 2:
       # it may calculate, and what it does to the deliverables is undone
       return "", [call("search_documents", query="allowable"),
+                  call("view_pages", path="/app/files/plan.pdf"),
                   call("write_file", path="/app/output/x.txt", content="x"),
                   call("bash", command=(
                       "pwd; echo $((6*7)) > mine.txt; cat mine.txt;"
                       " echo tampered > /app/output/memo.docx;"
                       " rm /app/output/result.json;"
                       " echo left > /app/output/audit-was-here"))]
-    tail = json.dumps(messages[-3:])
+    tail = json.dumps(messages[-5:])
+    assert '"image_url"' in json.dumps(messages[-1]), "its own picture"
     assert "addendum.txt: Addendum 1 supersedes" in tail, tail[:800]
     assert "there is no tool named write_file" in tail, tail[:800]
     assert "/tmp/audit\\n42" in tail, tail[:1200]

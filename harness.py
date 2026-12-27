@@ -76,6 +76,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import difflib
+import functools
 import io
 import json
 import math
@@ -409,7 +410,7 @@ the number, the option chosen) with the basis for each: reviewers grade conclusi
 (docx, xlsx, pptx) and PDFs as real files of that format. Do not make up names, signatures, stamps or licence \
 numbers: leave a signature line blank unless the documents say who signs. If the task asks you to send an e-mail, update a tracker, \
 open a work package or file a record, do it with the task's own tools: a file describing it does not count. An action \
-that reported success is done, even if no list shows it: do not send or create anything twice.
+that reported success is done, even if no list shows it: do not send or create anything twice, and never send or create a test: it reaches real people.
 6. Keep the project clean. Put scratch scripts and intermediate files in /tmp/work, not in the project folders: \
 whatever you leave in the project and output folders is handed to the reviewer.
 7. Verify before you finish: reopen every deliverable, check it against your checklist, recompute the key numbers \
@@ -542,13 +543,13 @@ Stay under 400 words."""
 
 AUDITOR_SYSTEM = """You are the independent checking engineer for a project deliverable. A colleague did the task \
 below. You see the task statement, the text of their files and their summary, and you can open and search the \
-project's documents{code}.{apps} Do not trust the summary. Work from the requirements to the files:
+project's documents{eyes}{code}.{apps} Do not trust the summary. Work from the requirements to the files:
 1. List what the task and the governing documents require of each deliverable: contents, format, limits, the \
 objective, and the rules by which the task says it is judged. Search for changes (addenda, revisions, supersessions, \
 e-mails) and use the governing value.
 2. Check the files against that list. Recompute the numbers the conclusion rests on from the source values{own}, and \
 check that every load, factor and allowance the documents give for them was used, not just listed. Read again how the \
-documents define each result, word by word: for which case, loads and parts, and whether every step used those.{test}
+documents define each result, word by word: for which case, loads and parts, and whether every step used those.{look}{test}
 You have few turns, so ask for several documents or searches at once, and only what you need.
 
 Then answer without calling a tool. List concrete defects only, the most serious first: a broken hard limit, a \
@@ -574,6 +575,16 @@ COMPARE_NOTE = """
 Now compare all of this with your own values and results, and check it against the task as your instructions say. \
 Where the two differ, find out who is right before you report a defect. Report the defects only, not your own \
 results."""
+
+# what the auditor's instructions add if it can look at pictures
+AUDIT_EYES = {
+    "eyes": ", look at pages, drawings and photos (view_pages)",
+    "look": (
+        " Where a value was read off a drawing, look at that part of the drawing"
+        " yourself."
+    ),
+}
+IMAGE_ERROR = re.compile(r"image|multi-?modal|(?<![a-z])vision", re.I)
 
 NO_DEFECTS = re.compile(r"\W*no (?:further |remaining |other )?defects\b", re.I)
 # the same as a sentence of its own, after a summary of what was checked
@@ -1256,6 +1267,35 @@ def image_parts(content: Any) -> int:
   )
 
 
+def strip_images(message: dict[str, Any], note: str) -> None:
+  """Replaces the images in a message by a note."""
+  message["content"] = [
+      p for p in message["content"] if p.get("type") != "image_url"
+  ] + [{"type": "text", "text": note}]
+
+
+def add_images(messages: list[dict[str, Any]], urls: list[str]) -> None:
+  """Appends pictures as a user message; older ones may become a note.
+
+  Args:
+    messages: A conversation that ends with the results of its tool calls.
+    urls: The pictures, as data URLs.
+  """
+  holders = [m for m in messages if image_parts(m.get("content"))]
+  held = sum(image_parts(m["content"]) for m in holders)
+  if held + len(urls) > IMAGE_MAX:
+    for m in holders[:-1]:
+      strip_images(
+          m,
+          "[older page images removed to save context; view again if needed]",
+      )
+  messages.append({
+      "role": "user",
+      "content": [{"type": "text", "text": "Images from the tools:"}]
+      + [{"type": "image_url", "image_url": {"url": u}} for u in urls],
+  })
+
+
 def clean(value: Any) -> Any:
   """Returns `value` with every string in it fit to be sent.
 
@@ -1306,6 +1346,37 @@ def clip(text: str, limit: int = TOOL_RESULT_CHARS) -> str:
   )
 
 
+def json_object(text: str) -> dict[str, Any]:
+  """Parses a JSON object that a model wrote.
+
+  Line breaks inside strings and stray brackets or quotes after its end are
+  accepted: models that write JSON within JSON often add one, and a refused
+  call says little about why.
+
+  Args:
+    text: The JSON text.
+
+  Returns:
+    The object.
+
+  Raises:
+    ValueError: If it is anything else.
+  """
+
+  def reject(constant):
+    raise ValueError(f"{constant} is not valid JSON")
+
+  text = text.strip()
+  value, end = json.JSONDecoder(
+      strict=False, parse_constant=reject
+  ).raw_decode(text)
+  if not isinstance(value, dict):
+    raise ValueError("the arguments must be a JSON object")
+  if text[end:].strip("]}\"'` \t\r\n"):
+    raise ValueError(f"more text after the object's end: {text[end:][:60]}")
+  return value
+
+
 def parse_arguments(call: dict[str, Any]) -> dict[str, Any] | str:
   """Parses a tool call's arguments into a dict or returns an error string.
 
@@ -1319,13 +1390,8 @@ def parse_arguments(call: dict[str, Any]) -> dict[str, Any] | str:
     The parsed arguments dictionary, or an error string for the model.
   """
 
-  def reject(constant):
-    raise ValueError(f"{constant} is not valid JSON")
-
   try:
-    args = json.loads(call["arguments"] or "{}", parse_constant=reject)
-    if not isinstance(args, dict):
-      raise ValueError("the arguments must be a JSON object")
+    args = json_object(call["arguments"] or "{}")
     call["arguments"] = (
         json.dumps(args, ensure_ascii=False)
         .encode("utf-8", "replace")
@@ -2027,6 +2093,7 @@ class Agent:
     self.recap = ""  # the notes that last replaced older turns
     self.restarts = 0
     self.vision_off = False  # set when the endpoint refuses images
+    self.pictured = self.refused = 0  # times images were added, and refused
     # soft limit on input and output tokens together; 0 for none
     self.token_cap = min(filter(None, (TOKEN_BUDGET, TASK_TOKEN_CAP)), default=0)
     self.rounds: int | None = None  # of verification; default VERIFY_ROUNDS
@@ -2752,6 +2819,7 @@ changed "$(pwd)" {roots}
     audit = AUDIT_TURNS > 0 and DOC_TOOLS
     code = audit and AUDIT_BASH and await self.guarded(files, True)
     readers = self.app_readers()
+    eyes = any(t["function"]["name"] == "view_pages" for t in self.tools)
     task = f"Task statement:\n<task>\n{self.session.instruction}\n</task>"
     work = (
         "\n\nFiles produced:\n"
@@ -2797,6 +2865,7 @@ changed "$(pwd)" {roots}
                       if readers
                       else "",
                       **(AUDIT_CODE if code else dict.fromkeys(AUDIT_CODE, "")),
+                      **(AUDIT_EYES if eyes else dict.fromkeys(AUDIT_EYES, "")),
                   )
                   if audit
                   else REVIEWER_SYSTEM
@@ -2905,14 +2974,26 @@ changed "$(pwd)" {roots}
     return result.get("exit_code") == 0
 
   async def texts(self, files: list[str]) -> str:
-    """Returns the produced files as text, up to REVIEW_CHARS characters."""
-    budget, parts = REVIEW_CHARS, []
+    """Returns the produced files as text, up to REVIEW_CHARS characters.
+
+    It says what is left out, or the reader reports a file as cut off.
+    """
+    budget, parts, named = REVIEW_CHARS, [], set()
     for path, text in await self.produced(files):
-      if budget <= 0:
-        break
-      text = text[: min(15_000, budget)]
-      budget -= len(text)
-      parts.append(f'<file path="{path}">\n{text}\n</file>')
+      shown = text[: min(15_000, budget)]
+      budget -= len(shown)
+      if len(text) > len(shown):
+        shown += (
+            f"\n[the file goes on: {len(text) - len(shown)} more characters are"
+            " left out here]"
+        )
+      named.add(path)
+      parts.append(f'<file path="{path}">\n{shown}\n</file>')
+    rest = [f for f in self.delivered(files) if f not in named]
+    if rest:
+      parts.append(
+          f"[{len(rest)} more files, not shown here: {', '.join(rest[:40])}]"
+      )
     return "\n".join(parts) or "(none)"
 
   async def produced(self, files: list[str]) -> list[tuple[str, str]]:
@@ -2972,7 +3053,7 @@ changed "$(pwd)" {roots}
         t
         for t in self.tools
         if t["function"]["name"]
-        in ("read_document", "search_documents", "read_file")
+        in ("read_document", "search_documents", "read_file", "view_pages")
     ] + ([audit_bash(folder or AUDIT_DIR)] if code else [])
     readers = self.app_readers()
     if readers:
@@ -3018,6 +3099,13 @@ changed "$(pwd)" {roots}
         await self.session.log(f"audit call failed: {str(exc)[:200]}")
         if last:
           messages.pop()
+        shown = [m for m in messages if image_parts(m.get("content"))]
+        if shown and IMAGE_ERROR.search(str(exc)):
+          for m in shown:
+            strip_images(m, "[these images cannot be shown]")
+          tools = [t for t in tools if t["function"]["name"] != "view_pages"]
+          names.discard("view_pages")
+          continue
         long = [
             m
             for m in messages
@@ -3066,6 +3154,7 @@ changed "$(pwd)" {roots}
         await self.session.log(f"audit: {turn + 1} turn(s)")
         return visible(reply.text)
       messages.append(reply.message())
+      images: list[str] = []
       for call in reply.calls.values():
         args = parse_arguments(call)
         if not isinstance(args, dict):
@@ -3090,12 +3179,17 @@ changed "$(pwd)" {roots}
                     + str(args.get("command", ""))
                 ),
             }
-          result = await self.run_tool(call["name"], args, audit=True)
+          result = await self.run_tool(
+              call["name"], args, audit=True, images=images
+          )
         result = clip(result, max(1000, AUDIT_CHARS - seen))
         seen += len(result)
         messages.append(
             {"role": "tool", "tool_call_id": call["id"], "content": result}
         )
+      if images:
+        add_images(messages, images)
+        seen += 4 * IMAGE_TOKENS * len(images)
       turn += 1
     return ""
 
@@ -3714,12 +3808,14 @@ changed "$(pwd)" {roots}
       )
     return window
 
-  async def view_pages(self, path: str, **args: Any) -> str:
+  async def view_pages(
+      self, path: str, images: list[str] | None = None, **args: Any
+  ) -> str:
     data = await self.fetch(path)
     urls, note = await convert(
         engtools.render, path, data, args.get("pages"), args.get("crop")
     )
-    self.pending_images += urls
+    (self.pending_images if images is None else images).extend(urls)
     return f"{note}; the image(s) follow after the tool results."
 
   async def write_office(self, path: str, content: Any) -> str:
@@ -3753,29 +3849,8 @@ changed "$(pwd)" {roots}
     """Adds rendered pages as a user message; older images become a note."""
     if not self.pending_images:
       return
-    with_images = [n for n, m in enumerate(self.messages) if image_parts(
-        m.get("content"))]
-    held = sum(image_parts(self.messages[n]["content"]) for n in with_images)
-    if held + len(self.pending_images) <= IMAGE_MAX:
-      with_images = []
-    for n in with_images[:-1]:
-      self.messages[n]["content"] = [
-          p
-          for p in self.messages[n]["content"]
-          if p.get("type") != "image_url"
-      ] + [{
-          "type": "text",
-          "text": "[older page images removed to save context; view again if"
-          " needed]",
-      }]
-    self.messages.append({
-        "role": "user",
-        "content": [{"type": "text", "text": "Images from the tools:"}]
-        + [
-            {"type": "image_url", "image_url": {"url": u}}
-            for u in self.pending_images
-        ],
-    })
+    add_images(self.messages, self.pending_images)
+    self.pictured += 1
     self.pending_images = []
 
   async def finish(self, why: str) -> str:
@@ -3881,7 +3956,8 @@ changed "$(pwd)" {roots}
     return same[0] if len(same) == 1 else name
 
   async def use_app(
-      self, name: str, args: dict[str, Any], audit: bool = False
+      self, name: str, args: dict[str, Any], audit: bool = False,
+      images: list[str] | None = None,
   ) -> str:
     """Runs a tool of the task's applications for the agent or the auditor."""
     server, t = self.mcp[name]
@@ -3895,7 +3971,7 @@ changed "$(pwd)" {roots}
           if left is None
           else asyncio.wait_for(call, max(1, left - self.finish_margin))
       )
-      result = await self.app_result(t["name"], text, files)
+      result = await self.app_result(t["name"], text, files, images)
     except asyncio.TimeoutError:
       result = "error: no answer before the task's time was up"
     except (taskbridge.TaskError, RuntimeError) as exc:
@@ -3912,7 +3988,8 @@ changed "$(pwd)" {roots}
     return result
 
   async def app_result(
-      self, tool: str, text: str, files: list[tuple[str, bytes]]
+      self, tool: str, text: str, files: list[tuple[str, bytes]],
+      images: list[str] | None = None,
   ) -> str:
     """Turns an application's answer into a tool result.
 
@@ -3934,7 +4011,7 @@ changed "$(pwd)" {roots}
       except ValueError as exc:
         text += f"\n[an image that cannot be shown: {exc}]"
         continue
-      self.pending_images += urls
+      (self.pending_images if images is None else images).extend(urls)
       shown += 1
     if shown:
       text += f"\n[{shown} image(s) follow after the tool results]"
@@ -4558,7 +4635,10 @@ changed "$(pwd)" {roots}
     )
 
   def drop_images(self, error: str) -> bool:
-    """Removes page images and view_pages once an endpoint refuses images.
+    """Removes page images that an endpoint refuses.
+
+    If it took earlier ones, only the newest can be at fault. Otherwise, or if
+    it happens again and again, view_pages goes too.
 
     Args:
       error: Error message string from a 400 response.
@@ -4566,22 +4646,25 @@ changed "$(pwd)" {roots}
     Returns:
       `True` if images were in the conversation and are now removed.
     """
-    if not re.search(r"image|multimodal|vision", error, re.I):
+    holders = [m for m in self.messages if image_parts(m.get("content"))]
+    if not holders or not IMAGE_ERROR.search(error):
       return False
-    found = False
-    for m in self.messages:
-      if image_parts(m.get("content")):
-        found = True
-        m["content"] = [
-            p for p in m["content"] if p.get("type") != "image_url"
-        ] + [{
-            "type": "text",
-            "text": "[the model endpoint refused page images; use"
-            " read_document instead]",
-        }]
+    self.refused += 1
+    if self.pictured > 1 and self.refused <= 3:
+      strip_images(
+          holders[-1],
+          "[the model endpoint refused these images: use read_document, or"
+          " view_pages with another crop]",
+      )
+      return True
+    for m in holders:
+      strip_images(
+          m,
+          "[the model endpoint refused page images; use read_document instead]",
+      )
     self.tools = [t for t in self.tools if t["function"]["name"] != "view_pages"]
     self.vision_off = True
-    return found
+    return True
 
   def use_responses(self, error: str) -> bool:
     """Switches to the Responses API if a Chat Completions 400 points there.
@@ -5001,7 +5084,8 @@ changed "$(pwd)" {roots}
     return data.decode("utf-8")
 
   async def run_tool(
-      self, name: str, args: dict[str, Any], audit: bool = False
+      self, name: str, args: dict[str, Any], audit: bool = False,
+      images: list[str] | None = None,
   ) -> str:
     """Dispatches a tool call by `name` and returns its clipped text output.
 
@@ -5011,6 +5095,7 @@ changed "$(pwd)" {roots}
       args: Parsed tool arguments dictionary.
       audit: Whether the reviewer makes the call, which does not count as the
         agent having opened a file.
+      images: Where pictures go; default `pending_images`, for the agent.
 
     Returns:
       The tool output or error string.
@@ -5023,7 +5108,16 @@ changed "$(pwd)" {roots}
     try:
       if name == "mcp_call":
         name, args = str(args.get("tool", "")), args.get("arguments") or {}
-        args = json.loads(args) if isinstance(args, str) else args
+        if isinstance(args, str):
+          try:
+            args = json_object(args)
+          except ValueError as exc:
+            return (
+                f"error: nothing was done, since `arguments` is not valid JSON"
+                f" ({exc}). Pass it as an object, not as a string, with every"
+                " value written out (no code). Do not try the tool out with"
+                " test values: what it sends or creates stays."
+            )
         name = self.mcp_name(name)
         if name not in self.mcp:
           near = difflib.get_close_matches(name, self.mcp, 5, 0.5)
@@ -5036,7 +5130,7 @@ changed "$(pwd)" {roots}
               "error: you can only read in the applications. Write in your final"
               " report what you would do there."
           )
-        return await self.use_app(name, args, audit)
+        return await self.use_app(name, args, audit, images)
       if name == "mcp_find":
         return self.find_mcp(str(args.get("query", "")))
       if name == "notes" and DOC_TOOLS:
@@ -5057,7 +5151,7 @@ changed "$(pwd)" {roots}
               else {}
           ),
           **(
-              {"view_pages": self.view_pages}
+              {"view_pages": functools.partial(self.view_pages, images=images)}
               if VISION and not self.vision_off
               else {}
           ),

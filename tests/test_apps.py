@@ -203,6 +203,30 @@ async def test_applications_that_start_late(d):
 
 
 @quick
+async def test_arguments_written_as_text(d):
+  """A stray bracket must not lead to trial e-mails."""
+  session = Gateway(d)
+  agent = await connected(session)
+  for tail in ("", "]", "}\n", '"'):
+    said = await agent.run_tool("mcp_call", {
+        "tool": "apps__send_email",
+        "arguments": '{"to": "a@x", "body": "two\nlines"}' + tail})
+    assert '"id": 77' in said, (tail, said)
+  assert len(session.called) == 4
+  for bad in ('{"to": "a@x", "body": "A" * 500}', '{"to": "a@x"}, "body": "b"',
+              '["a@x"]'):
+    said = await agent.run_tool("mcp_call", {
+        "tool": "apps__send_email", "arguments": bad})
+    assert said.startswith("error: nothing was done"), said
+  assert len(session.called) == 4
+  call = {"arguments": '{"tool": "x"}]'}
+  assert harness.parse_arguments(call) == {"tool": "x"}
+  assert call["arguments"] == '{"tool": "x"}'
+  call = {"arguments": '{"tool": NaN}'}
+  assert harness.parse_arguments(call).startswith("error")
+
+
+@quick
 async def test_restarted_application(d):
   session = Gateway(d)
   agent = await connected(session)
@@ -254,6 +278,10 @@ async def test_names_and_answers(d):
     assert "1 image(s) follow" in said and "plain words" in said, said
     assert len(agent.pending_images) == 1
     assert read(f"{d}/results/001_snapshot_get_image.pdf") == "%PDF-1"
+    # those the auditor asks for are its own
+    own = []
+    await agent.run_tool("apps__snapshot_get_image", {}, audit=True, images=own)
+    assert len(own) == 1 and len(agent.pending_images) == 1
     agent.vision_off = True
     said = await agent.run_tool("apps__snapshot_get_image", {})
     assert "1 image(s) not shown" in said and len(agent.pending_images) == 1
@@ -261,7 +289,7 @@ async def test_names_and_answers(d):
     session.answers["read_email"] = {"content": [{"type": "text", "text": long}]}
     said = await agent.run_tool("apps__read_email", {"mail_id": "<m1@x>"})
     assert len(said) <= harness.TOOL_RESULT_CHARS and said.endswith("the end")
-    assert read(f"{d}/results/003_read_email.txt") == long, said[:200]
+    assert read(f"{d}/results/004_read_email.txt") == long, said[:200]
   finally:
     harness.APP_RESULTS = kept
 

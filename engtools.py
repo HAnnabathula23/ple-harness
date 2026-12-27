@@ -60,6 +60,7 @@ OFFICE_EXT = {".docx", ".docm", ".dotx", ".xlsx", ".xlsm", ".xltx", ".pptx", ".p
 # A rendered image's longest side, in pixels: enough to read drawing text
 # without sending more than a vision model downsamples to anyway.
 MAX_SIDE = 1568
+PNG_BYTES = 1_000_000  # a larger picture may be sent as JPEG
 
 
 def ext(name: str) -> str:
@@ -783,15 +784,36 @@ def index_text(name: str, data: bytes, max_rows: int) -> str:
   return to_text(name, data, "all", None, max_rows)
 
 
-def _png_data_url(image: Any) -> str:
-  image = image.convert("RGB") if image.mode not in ("RGB", "L") else image
+def _data_url(image: Any) -> str:
+  """Encodes an image for a model: as PNG, or as JPEG if that is far smaller.
+
+  Drawings are sharper and smaller as PNG. Photos and noisy scans take several
+  megabytes, and a dozen of them can be more than an endpoint accepts at once.
+  """
+  from PIL import Image  # pylint: disable=g-import-not-at-top
+
+  if image.mode not in ("RGB", "L"):
+    if "A" in image.getbands() or "transparency" in image.info:
+      # a see-through drawing has its black lines on what would become black
+      image = image.convert("RGBA")
+      image = Image.alpha_composite(
+          Image.new("RGBA", image.size, "white"), image
+      )
+    image = image.convert("RGB")
   w, h = image.size
   scale = min(1.0, MAX_SIDE / max(w, h))
   if scale < 1.0:
     image = image.resize((max(1, int(w * scale)), max(1, int(h * scale))))
-  buf = io.BytesIO()
+  buf, kind = io.BytesIO(), "png"
   image.save(buf, format="PNG", optimize=True)
-  return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
+  if buf.tell() > PNG_BYTES:
+    small = io.BytesIO()
+    image.save(small, format="JPEG", quality=90, subsampling=0)
+    if small.tell() < buf.tell() / 2:
+      buf, kind = small, "jpeg"
+  return (
+      f"data:image/{kind};base64," + base64.b64encode(buf.getvalue()).decode()
+  )
 
 
 def _window(crop: Any) -> tuple[float, float, float, float]:
@@ -825,7 +847,7 @@ def render(
   Returns:
     (data URLs, a text note describing what was rendered).
   """
-  from PIL import Image  # pylint: disable=g-import-not-at-top
+  from PIL import Image, ImageOps  # pylint: disable=g-import-not-at-top
 
   x0, y0, x1, y1 = _window(crop)
   if data[:5] == b"%PDF-" or ext(name) == ".pdf":
@@ -843,7 +865,7 @@ def render(
             scale=min(8.0, MAX_SIDE / max((x1 - x0) * w, (y1 - y0) * h)),
             crop=(x0 * w, (1 - y1) * h, (1 - x1) * w, y0 * h),
         ).to_pil()
-        urls.append(_png_data_url(image))
+        urls.append(_data_url(image))
       note = (
           f"rendered page(s) {', '.join(str(i + 1) for i in chosen)} of"
           f" {count}" + (f", cropped to {list(crop)}" if crop else "")
@@ -853,10 +875,11 @@ def render(
       pdf.close()
 
   def cut(content: bytes) -> tuple[str, str]:
-    image = Image.open(io.BytesIO(content))
+    # photos may be stored sideways
+    image = ImageOps.exif_transpose(Image.open(io.BytesIO(content)))
     w, h = image.size
     part = image.crop((int(x0 * w), int(y0 * h), int(x1 * w), int(y1 * h)))
-    return _png_data_url(part), f"{w}x{h}"
+    return _data_url(part), f"{w}x{h}"
 
   cropped = f", cropped to {list(crop)}" if crop else ""
   if ext(name) in OFFICE_EXT:

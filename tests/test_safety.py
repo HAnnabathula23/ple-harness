@@ -269,6 +269,50 @@ async def test_missing_archive_is_packed(d):
 
 
 @in_folder
+async def test_auditor_sees_pictures(d):
+  from PIL import Image  # pylint: disable=g-import-not-at-top
+  Image.new("RGB", (40, 30), "white").save(f"{d}/plan.png")
+  agent = harness.Agent(Session(d))
+  agent.tools = [*agent.tools, harness.VIEW_TOOL]
+  asked = []
+  steps = [reply("", ("view_pages", {"path": f"{d}/plan.png"})),
+           harness.StreamBadRequest("image input is not supported"),
+           reply("1. The door is on the other side.")]
+
+  async def stream(messages, tool_choice, reserve, head=None, tools=None,
+                   brief=False):
+    del tool_choice, reserve, head, brief
+    asked.append((sum(harness.image_parts(m["content"]) for m in messages),
+                  {t["function"]["name"] for t in tools}))
+    step = steps.pop(0)
+    if isinstance(step, Exception):
+      raise step
+    return step
+
+  agent.stream = stream
+  kept, harness.VISION = harness.VISION, True
+  try:
+    said = await agent.audit([{"role": "system", "content": "s"},
+                              {"role": "user", "content": "u"}])
+  finally:
+    harness.VISION = kept
+  assert said == "1. The door is on the other side."
+  assert [n for n, _ in asked] == [0, 1, 0], asked
+  assert ["view_pages" in t for _, t in asked] == [True, True, False]
+  assert not agent.pending_images
+  # it is told where a text was cut
+  with open(f"{d}/long.txt", "w") as f:
+    f.write("x" * 15_100)
+  names = [f"{d}/{n}.txt" for n in range(15)]
+  for name in names:
+    with open(name, "w") as f:
+      f.write("short")
+  text = await agent.texts([f"{d}/long.txt", *names])
+  assert "[the file goes on: 100 more characters" in text
+  assert "[4 more files, not shown here: " in text
+
+
+@in_folder
 async def test_auditor_always_answers(d):
   agent = harness.Agent(Session(d))
   asked, thought = [], []

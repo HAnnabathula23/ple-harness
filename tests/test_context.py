@@ -429,9 +429,36 @@ async def images() -> None:
         sizes == [2, 4, 6, 8, 10, 12, 4, 6, 8, 10, 12, 4, 6, 8, 10, 12], sizes)
 
 
+async def refused_images() -> None:
+  refusal = "Unable to process input image"
+
+  def left(a) -> list[int]:
+    return [harness.image_parts(m["content"]) for m in a.messages
+            if isinstance(m["content"], list)]
+
+  a = agent(Server(4))
+  a.pending_images = ["data:image/png;base64,x"]
+  a.attach_images()
+  check("an endpoint that takes no images gets none from then on",
+        a.drop_images("no such model revision") is False and left(a) == [1]
+        and a.drop_images(refusal) and left(a) == [0] and a.vision_off)
+  a = agent(Server(4))
+  for _ in range(3):
+    a.pending_images = ["data:image/png;base64,x"]
+    a.attach_images()
+  check("one bad image does not end the use of images",
+        a.drop_images(refusal) and left(a) == [1, 1, 0] and not a.vision_off)
+  a.drop_images(refusal)
+  a.drop_images(refusal)
+  a.attach_images()
+  check("no image left, nothing to remedy",
+        left(a) == [0, 0, 0] and a.drop_images(refusal) is False)
+
+
 async def main() -> None:
   for part in (long_run, keeps_recent, takes_notes, notes_fail, context_full,
-               clock, drafts, steps_left, cad_hints, images):
+               clock, drafts, steps_left, cad_hints, images,
+               refused_images):
     print(f"-- {part.__name__}")
     await part()
 
